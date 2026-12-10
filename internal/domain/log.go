@@ -1,7 +1,9 @@
 package domain
 
 import (
+	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -36,6 +38,29 @@ func (l Level) String() string {
 	}
 }
 
+// ParseLevel converts a level name (case-insensitive) into a Level value.
+// Empty string and "all" map to LevelUnknown so CLI flags can disable level filtering.
+func ParseLevel(s string) (Level, error) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "", "ALL", "UNKNOWN":
+		return LevelUnknown, nil
+	case "TRACE":
+		return LevelTrace, nil
+	case "DEBUG":
+		return LevelDebug, nil
+	case "INFO":
+		return LevelInfo, nil
+	case "WARN", "WARNING":
+		return LevelWarn, nil
+	case "ERROR", "ERR":
+		return LevelError, nil
+	case "FATAL", "PANIC":
+		return LevelFatal, nil
+	default:
+		return LevelUnknown, fmt.Errorf("invalid log level %q (expected trace, debug, info, warn, error, fatal, or all)", s)
+	}
+}
+
 type LogEntry struct {
 	Level     Level
 	Timestamp time.Time
@@ -49,7 +74,6 @@ type Filter struct {
 	Search   *regexp.Regexp
 }
 
-// checks if provided log entry matches filtering options
 func (f Filter) Matches(entry LogEntry) bool {
 	if f.MinLevel > LevelUnknown && entry.Level < f.MinLevel {
 		return false

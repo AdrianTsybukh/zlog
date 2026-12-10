@@ -1,0 +1,87 @@
+package store
+
+import (
+	"sync"
+
+	"zlog/internal/domain"
+)
+
+// RingBuffer stores a bounded sliding window of parsed log entries for
+// interactive querying without letting memory grow unbounded on long streams.
+type RingBuffer struct {
+	mu       sync.RWMutex
+	entries  []domain.LogEntry
+	head     int
+	count    int
+	capacity int
+	// version monotonically increments on every Add so the TUI tick loop can
+	// skip redundant Query calls and viewport re-renders when nothing changed.
+	version uint64
+}
+
+func NewRingBuffer(capacity int) *RingBuffer {
+	if capacity <= 0 {
+		capacity = 1
+	}
+	return &RingBuffer{
+		entries:  make([]domain.LogEntry, capacity),
+		capacity: capacity,
+	}
+}
+
+func (r *RingBuffer) Add(entry domain.LogEntry) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.entries[r.head] = entry
+	r.head = (r.head + 1) % r.capacity
+	if r.count < r.capacity {
+		r.count++
+	}
+	r.version++
+}
+
+// Query returns all stored entries matching filter in chronological (oldest-first) order.
+func (r *RingBuffer) Query(filter domain.Filter) []domain.LogEntry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.count == 0 {
+		return nil
+	}
+
+	start := 0
+	if r.count == r.capacity {
+		start = r.head
+	}
+
+	matched := make([]domain.LogEntry, 0, r.count)
+	for i := 0; i < r.count; i++ {
+		entry := r.entries[(start+i)%r.capacity]
+		if filter.Matches(entry) {
+			matched = append(matched, entry)
+		}
+	}
+	return matched
+}
+
+// Version returns the total number of Add operations performed on the buffer.
+func (r *RingBuffer) Version() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.version
+}
+
+// Count returns the current number of entries retained in the buffer.
+func (r *RingBuffer) Count() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.count
+}
+
+// Capacity returns the maximum number of entries the buffer can retain.
+func (r *RingBuffer) Capacity() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.capacity
+}

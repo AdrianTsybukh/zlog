@@ -63,7 +63,7 @@ func (e *Engine) parseJSON(trimmed, raw string) (domain.LogEntry, bool) {
 
 	for _, key := range []string{"level", "lvl", "severity", "log.level"} {
 		if val, ok := fields[key].(string); ok {
-			entry.Level = parseLevelString(val)
+			entry.Level, _ = domain.ParseLevel(val)
 			delete(fields, key)
 			break
 		}
@@ -111,7 +111,7 @@ func (e *Engine) parsePlain(raw string) domain.LogEntry {
 
 	if submatches := headLevelRegex.FindStringSubmatchIndex(msg); submatches != nil {
 		levelStr := msg[submatches[2]:submatches[3]]
-		entry.Level = parseLevelString(levelStr)
+		entry.Level, _ = domain.ParseLevel(levelStr)
 		msg = msg[submatches[1]:]
 	}
 
@@ -124,36 +124,28 @@ func (e *Engine) parsePlain(raw string) domain.LogEntry {
 	return entry
 }
 
-func parseLevelString(s string) domain.Level {
-	switch strings.ToUpper(strings.TrimSpace(s)) {
-	case "TRACE":
-		return domain.LevelTrace
-	case "DEBUG":
-		return domain.LevelDebug
-	case "INFO":
-		return domain.LevelInfo
-	case "WARN", "WARNING":
-		return domain.LevelWarn
-	case "ERROR", "ERR":
-		return domain.LevelError
-	case "FATAL", "PANIC":
-		return domain.LevelFatal
-	default:
-		return domain.LevelUnknown
-	}
-}
-
 func parseTimeString(s string) (time.Time, error) {
-	layouts := []string{
+	tzLayouts := []string{
 		time.RFC3339,
 		time.RFC3339Nano,
-		"2006-01-02 15:04:05.000",
-		"2006-01-02 15:04:05",
 	}
-	for _, layout := range layouts {
+	for _, layout := range tzLayouts {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t, nil
 		}
 	}
+
+	// Interpret timezone-less log timestamps in time.Local rather than UTC so they
+	// align with local wall-clock time when mixed with RFC3339 entries.
+	localLayouts := []string{
+		"2006-01-02 15:04:05.000",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range localLayouts {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, nil
+		}
+	}
+
 	return time.Time{}, strconv.ErrSyntax
 }
