@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"sync"
 
 	"zlog/internal/domain"
@@ -32,6 +33,23 @@ func NewRingBuffer(capacity int) *RingBuffer {
 func (r *RingBuffer) Add(entry domain.LogEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	// Merge indented continuation/stacktrace lines into the most recently stored
+	// parent entry without advancing head or count. Orphan leading lines when
+	// count == 0 fall through and are stored normally so no input is dropped.
+	if entry.IsContinuation && r.count > 0 {
+		lastIdx := (r.head - 1 + r.capacity) % r.capacity
+		line := strings.TrimRight(entry.Raw, "\r\n")
+		if r.entries[lastIdx].Stacktrace == "" {
+			r.entries[lastIdx].Stacktrace = line
+		} else {
+			r.entries[lastIdx].Stacktrace += "\n" + line
+		}
+		// Bump version without altering parent's Seq so the TUI tick loop
+		// refreshes while Seq remains strictly monotonic for subsequent entries.
+		r.version++
+		return
+	}
 
 	// Assign a strictly monotonic Seq before storing so the TUI can pin its
 	// cursor to a specific entry across ring wrap-arounds while paused.

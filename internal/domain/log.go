@@ -68,6 +68,12 @@ type LogEntry struct {
 	Message   string
 	Raw       string
 	Fields    map[string]any
+	// IsContinuation marks indented stacktrace/continuation lines so RingBuffer
+	// can merge them into the preceding parent entry without buffering in plain mode.
+	IsContinuation bool
+	// Stacktrace holds newline-joined continuation lines attached to this entry.
+	// Stored as an immutable string so value copies from RingBuffer.Query are race-free.
+	Stacktrace string
 }
 
 type Filter struct {
@@ -80,8 +86,12 @@ func (f Filter) Matches(entry LogEntry) bool {
 		return false
 	}
 
-	if f.Search != nil && !f.Search.MatchString(entry.Raw) {
-		return false
+	if f.Search != nil {
+		matched := f.Search.MatchString(entry.Raw) ||
+			(entry.Stacktrace != "" && f.Search.MatchString(entry.Stacktrace))
+		if !matched {
+			return false
+		}
 	}
 
 	return true

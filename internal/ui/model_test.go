@@ -593,6 +593,132 @@ func TestFormatEntryRowSelectedWrappingParity(t *testing.T) {
 	}
 }
 
+func TestInspectorStacktraceAndLiveUpdates(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(prevProfile)
+	})
+
+	ring := store.NewRingBuffer(20)
+	ts := time.Date(2026, 12, 22, 18, 31, 10, 0, time.Local)
+
+	// Entry 1: plain entry where Raw == Message (duplicate Raw should be omitted).
+	ring.Add(domain.LogEntry{
+		Timestamp: ts,
+		Level:     domain.LevelError,
+		Message:   "unhandled exception in worker",
+		Raw:       "unhandled exception in worker",
+	})
+	ring.Add(domain.LogEntry{
+		Level:          domain.LevelError,
+		Raw:            "    at worker.run(worker.go:18)",
+		IsContinuation: true,
+	})
+
+	// Entry 2: valid JSON entry with multi-line stacktrace.
+	jsonRaw := `{"level":"fatal","msg":"db connection panic during checkout commit","service":"orders","tx":"tx-998877665544332211"}`
+	ring.Add(domain.LogEntry{
+		Timestamp: ts,
+		Level:     domain.LevelFatal,
+		Message:   "db connection panic during checkout commit",
+		Raw:       jsonRaw,
+		Fields:    map[string]any{"service": "orders", "tx": "tx-998877665544332211"},
+	})
+	ring.Add(domain.LogEntry{
+		Level:          domain.LevelFatal,
+		Raw:            "    goroutine 12 [running]:",
+		IsContinuation: true,
+	})
+	ring.Add(domain.LogEntry{
+		Level:          domain.LevelFatal,
+		Raw:            "\tgithub.com/app/db/pool.go:142",
+		IsContinuation: true,
+	})
+
+	entries := ring.Query(domain.Filter{})
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 merged entries, got %d", len(entries))
+	}
+
+	// Verify (+1 line) and (+2 lines) badges and selected/unselected wrapping parity.
+	plainRow := ansi.Strip(strings.Join(FormatEntryRow(entries[0], 100, false, true), "\n"))
+	if !strings.Contains(plainRow, "(+1 line)") {
+		t.Fatalf("expected (+1 line) badge for single-line stacktrace, got %q", plainRow)
+	}
+
+	for _, width := range []int{90, 120, 140} {
+		unselected := FormatEntryRow(entries[1], width, false, true)
+		selected := FormatEntryRow(entries[1], width, true, true)
+		if len(selected) != len(unselected) {
+			t.Fatalf("width=%d: selected line count=%d != unselected=%d", width, len(selected), len(unselected))
+		}
+		var normalizedParts []string
+		for _, l := range unselected {
+			normalizedParts = append(normalizedParts, strings.TrimSpace(ansi.Strip(l)))
+		}
+		normalized := strings.Join(normalizedParts, " ")
+		if !strings.Contains(normalized, "(+2 lines)") {
+			t.Fatalf("width=%d: expected (+2 lines) badge in row, got:\n%s", width, normalized)
+		}
+		for i := range selected {
+			if ansi.Strip(selected[i])[2:] != ansi.Strip(unselected[i])[2:] {
+				t.Errorf("width=%d: line %d wrap mismatch with badge:\n  sel: %q\n  uns: %q", width, i, ansi.Strip(selected[i]), ansi.Strip(unselected[i]))
+			}
+			if lipgloss.Width(selected[i]) > width {
+				t.Errorf("width=%d: selected line %d exceeds width", width, i)
+			}
+		}
+	}
+
+	// Verify inspector renders pretty JSON AND Stacktrace together (preserving indentation).
+	jsonBody := ansi.Strip(FormatInspectorBody(entries[1], 100))
+	for _, want := range []string{
+		"\"service\": \"orders\"",
+		"Stacktrace",
+		"    goroutine 12 [running]:",
+		"github.com/app/db/pool.go:142",
+	} {
+		if !strings.Contains(jsonBody, want) {
+			t.Fatalf("JSON inspector body missing %q:\n%s", want, jsonBody)
+		}
+	}
+
+	// Verify plain entry omits duplicate Raw when Raw == Message, while showing Message and Stacktrace.
+	plainBody := ansi.Strip(FormatInspectorBody(entries[0], 100))
+	if !strings.Contains(plainBody, "Message") || !strings.Contains(plainBody, "Stacktrace") || !strings.Contains(plainBody, "    at worker.run(worker.go:18)") {
+		t.Fatalf("plain inspector body missing expected sections:\n%s", plainBody)
+	}
+	if strings.Contains(plainBody, "\nRaw\n") || strings.HasPrefix(plainBody, "Raw\n") {
+		t.Fatalf("plain inspector body should omit duplicate Raw section:\n%s", plainBody)
+	}
+
+	// Verify open inspector updates live when a new stacktrace line arrives on the same selectedSeq.
+	m := NewModel(ring, domain.Filter{}, "stdin")
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 24})
+	m, _ = updateModel(t, m, keyMsg("enter"))
+	if !m.inspectorOpen || m.selectedSeq != entries[1].Seq {
+		t.Fatalf("expected inspector open on Seq %d, got open=%v seq=%d", entries[1].Seq, m.inspectorOpen, m.selectedSeq)
+	}
+
+	ring.Add(domain.LogEntry{
+		Level:          domain.LevelFatal,
+		Raw:            "    at checkout.Commit(checkout.go:305)",
+		IsContinuation: true,
+	})
+	m, _ = updateModel(t, m, tickMsg(time.Now()))
+
+	if m.selectedSeq != entries[1].Seq {
+		t.Fatalf("selectedSeq changed to %d after continuation merge, want %d", m.selectedSeq, entries[1].Seq)
+	}
+	// Scroll inspector to bottom and verify newly appended frame is present.
+	m.inspectorVP.GotoBottom()
+	inspView := ansi.Strip(m.inspectorVP.View())
+	if !strings.Contains(inspView, "checkout.Commit(checkout.go:305)") {
+		t.Fatalf("open inspector did not live-update with newly arrived stacktrace frame:\n%s", inspView)
+	}
+}
+
 func TestFormatEntryPlainLocalTime(t *testing.T) {
 	ts := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
 	entry := domain.LogEntry{

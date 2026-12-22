@@ -19,9 +19,10 @@ const (
 var (
 	selectedRowBg = lipgloss.Color("237")
 
-	timestampStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	separatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-	fieldsStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	timestampStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	separatorStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	fieldsStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	continuationBadgeStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 
 	traceLevelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	debugLevelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
@@ -54,8 +55,9 @@ var (
 	inspectorUnfocusedBorderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	inspectorMetaSeqStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
 	inspectorHintStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	inspectorSectionStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
-	inspectorMutedStyle           = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	inspectorSectionStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
+	inspectorMutedStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	inspectorStacktraceStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("174"))
 
 	jsonKeyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
 	jsonStringStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
@@ -145,6 +147,11 @@ func FormatEntryWrapped(e domain.LogEntry, width int) string {
 // identical line breaks and heights whether a row is selected or not.
 func FormatEntryRow(e domain.LogEntry, width int, selected bool, listFocused bool) []string {
 	line := FormatEntry(e)
+	if badge := formatContinuationBadge(e.Stacktrace); badge != "" {
+		// Append the badge before wrapping so selected and unselected rows
+		// always share identical line breaks and physical heights.
+		line += continuationBadgeStyle.Render(badge)
+	}
 
 	// Reserve 2 columns for the cursor gutter ("> " or "  ") when width allows.
 	useGutter := width <= 0 || width >= 4
@@ -278,35 +285,68 @@ func sgrResetsBackground(params string) bool {
 
 // FormatInspectorBody renders the inspector pane body for a log entry.
 // Valid JSON raw lines are pretty-printed and syntax-highlighted; plain text
-// or stacktrace lines show Message, pretty-printed Fields (if any), and Raw.
+// lines show Message, pretty-printed Fields (if any), and Raw (omitted when
+// identical to Message). Attached continuation lines render under a Stacktrace
+// section below the primary payload for both JSON and plain entries.
 func FormatInspectorBody(e domain.LogEntry, width int) string {
+	var sections []string
+
 	rawTrimmed := strings.TrimSpace(e.Raw)
 	if rawTrimmed != "" && json.Valid([]byte(rawTrimmed)) {
 		if pretty, ok := prettyJSON(rawTrimmed); ok {
-			return wrapInspectorLines(colorizeJSON(pretty), width)
+			sections = append(sections, wrapInspectorLines(colorizeJSON(pretty), width))
 		}
 	}
 
-	var sections []string
+	if len(sections) == 0 {
+		msgBody := sanitizeMessage(e.Message)
+		if msgBody == "" {
+			msgBody = inspectorMutedStyle.Render("(empty)")
+		}
+		sections = append(sections, inspectorSectionStyle.Render("Message")+"\n"+wrapInspectorLines(msgBody, width))
 
-	msgBody := sanitizeMessage(e.Message)
-	if msgBody == "" {
-		msgBody = inspectorMutedStyle.Render("(empty)")
-	}
-	sections = append(sections, inspectorSectionStyle.Render("Message")+"\n"+wrapInspectorLines(msgBody, width))
+		if len(e.Fields) > 0 {
+			fieldsBody := formatInspectorFields(e.Fields)
+			sections = append(sections, inspectorSectionStyle.Render("Fields")+"\n"+wrapInspectorLines(fieldsBody, width))
+		}
 
-	if len(e.Fields) > 0 {
-		fieldsBody := formatInspectorFields(e.Fields)
-		sections = append(sections, inspectorSectionStyle.Render("Fields")+"\n"+wrapInspectorLines(fieldsBody, width))
+		if strings.TrimSpace(e.Raw) != strings.TrimSpace(e.Message) {
+			rawBody := strings.ReplaceAll(e.Raw, "\r", "")
+			if rawBody == "" {
+				rawBody = inspectorMutedStyle.Render("(empty)")
+			}
+			sections = append(sections, inspectorSectionStyle.Render("Raw")+"\n"+wrapInspectorLines(rawBody, width))
+		}
 	}
 
-	rawBody := strings.ReplaceAll(e.Raw, "\r", "")
-	if rawBody == "" {
-		rawBody = inspectorMutedStyle.Render("(empty)")
+	if e.Stacktrace != "" {
+		stackBody := formatInspectorStacktrace(e.Stacktrace, width)
+		sections = append(sections, inspectorSectionStyle.Render("Stacktrace")+"\n"+stackBody)
 	}
-	sections = append(sections, inspectorSectionStyle.Render("Raw")+"\n"+wrapInspectorLines(rawBody, width))
 
 	return strings.Join(sections, "\n\n")
+}
+
+func formatContinuationBadge(stacktrace string) string {
+	if stacktrace == "" {
+		return ""
+	}
+	count := strings.Count(stacktrace, "\n") + 1
+	if count == 1 {
+		return " (+1 line)"
+	}
+	return fmt.Sprintf(" (+%d lines)", count)
+}
+
+func formatInspectorStacktrace(stacktrace string, width int) string {
+	clean := strings.ReplaceAll(stacktrace, "\r", "")
+	lines := strings.Split(clean, "\n")
+	// Style line-by-line rather than the whole multiline block so lipgloss does
+	// not pad shorter stack frames out to the longest line width.
+	for i, l := range lines {
+		lines[i] = inspectorStacktraceStyle.Render(l)
+	}
+	return wrapInspectorLines(strings.Join(lines, "\n"), width)
 }
 
 func prettyJSON(raw string) (string, bool) {

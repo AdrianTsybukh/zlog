@@ -110,6 +110,71 @@ func TestRingBufferQueryFiltering(t *testing.T) {
 	}
 }
 
+func TestRingBufferContinuationMerging(t *testing.T) {
+	t.Run("orphan leading continuation when empty is stored normally", func(t *testing.T) {
+		rb := NewRingBuffer(4)
+		rb.Add(domain.LogEntry{
+			Level:          domain.LevelUnknown,
+			Message:        "    orphan line",
+			Raw:            "    orphan line",
+			IsContinuation: true,
+		})
+		if rb.Count() != 1 || rb.Version() != 1 {
+			t.Fatalf("Count=%d Version=%d, want 1 and 1", rb.Count(), rb.Version())
+		}
+		got := rb.Query(domain.Filter{})
+		if len(got) != 1 || got[0].Raw != "    orphan line" || got[0].Seq != 1 || got[0].Stacktrace != "" {
+			t.Fatalf("orphan entry = %+v", got)
+		}
+	})
+
+	t.Run("merges stacktrace into JSON and plain parents across wrap-around", func(t *testing.T) {
+		rb := NewRingBuffer(2)
+
+		jsonRaw := `{"level":"error","msg":"panic in handler"}`
+		rb.Add(domain.LogEntry{Level: domain.LevelError, Message: "panic in handler", Raw: jsonRaw})
+		rb.Add(domain.LogEntry{Level: domain.LevelError, Raw: "\tmain.handle()", IsContinuation: true})
+		rb.Add(domain.LogEntry{Level: domain.LevelError, Raw: "    at /app/server.go:99\r\n", IsContinuation: true})
+
+		if rb.Count() != 1 {
+			t.Fatalf("Count after merging 2 continuations = %d, want 1", rb.Count())
+		}
+		if rb.Version() != 3 {
+			t.Fatalf("Version after parent + 2 continuations = %d, want 3", rb.Version())
+		}
+
+		// Add second entry so buffer fills and head wraps to 0.
+		rb.Add(domain.LogEntry{Level: domain.LevelFatal, Message: "plain crash", Raw: "FATAL plain crash"})
+		// Continuation right when head == 0 must attach to entries[capacity-1] (Seq 4).
+		rb.Add(domain.LogEntry{Level: domain.LevelFatal, Raw: "\truntime/panic.go:12", IsContinuation: true})
+
+		// Query matching text inside the JSON entry's Stacktrace returns parent with untouched Raw JSON.
+		matched := rb.Query(domain.Filter{Search: regexp.MustCompile(`server\.go:99`)})
+		if len(matched) != 1 {
+			t.Fatalf("Query(server.go:99) returned %d entries, want 1", len(matched))
+		}
+		if matched[0].Raw != jsonRaw {
+			t.Errorf("parent Raw = %q, want untouched JSON %q", matched[0].Raw, jsonRaw)
+		}
+		wantStack := "\tmain.handle()\n    at /app/server.go:99"
+		if matched[0].Stacktrace != wantStack {
+			t.Errorf("parent Stacktrace = %q, want %q", matched[0].Stacktrace, wantStack)
+		}
+
+		// Verify wrap-around target and strictly increasing Seq values.
+		all := rb.Query(domain.Filter{})
+		if len(all) != 2 {
+			t.Fatalf("all entries = %d, want 2", len(all))
+		}
+		if all[0].Seq != 1 || all[1].Seq != 4 {
+			t.Fatalf("Seqs = [%d, %d], want [1, 4]", all[0].Seq, all[1].Seq)
+		}
+		if all[1].Stacktrace != "\truntime/panic.go:12" {
+			t.Errorf("wrapped parent Stacktrace = %q, want %q", all[1].Stacktrace, "\truntime/panic.go:12")
+		}
+	})
+}
+
 func TestRingBufferConcurrency(t *testing.T) {
 	rb := NewRingBuffer(128)
 	const writers = 4

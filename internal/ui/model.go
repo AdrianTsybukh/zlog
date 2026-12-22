@@ -48,11 +48,12 @@ type Model struct {
 	topIdx      int
 
 	// Split-pane inspector state.
-	inspectorOpen  bool
-	inspectorFocus bool
-	inspectorVP    viewport.Model
-	inspectorSeq   uint64
-	inspectorWidth int
+	inspectorOpen    bool
+	inspectorFocus   bool
+	inspectorVP      viewport.Model
+	inspectorSeq     uint64
+	inspectorWidth   int
+	inspectorVersion uint64
 
 	searchInput textinput.Model
 
@@ -396,12 +397,12 @@ func (m *Model) refreshData() {
 		}
 	}
 
-	m.ensureSelectionVisible(m.listHeight())
-	m.syncInspectorIfOpen()
-
 	m.lastVersion = version
 	m.filterDirty = false
 	m.renderCount++
+
+	m.ensureSelectionVisible(m.listHeight())
+	m.syncInspectorIfOpen()
 }
 
 func (m Model) effectiveWidth() int {
@@ -577,13 +578,15 @@ func (m *Model) syncInspectorContent() {
 		m.inspectorVP.GotoTop()
 		m.inspectorSeq = 0
 		m.inspectorWidth = innerWidth
+		m.inspectorVersion = m.lastVersion
 		return
 	}
 
 	entry := m.filtered[m.selectedIdx]
-	// Avoid re-marshaling JSON or resetting scroll when the same entry remains
-	// selected across incoming background ticks at the same width.
-	if entry.Seq == m.inspectorSeq && innerWidth == m.inspectorWidth {
+	// Re-render whenever the selected entry, width, or ring version changes so
+	// newly merged stacktrace lines appear live without resetting scroll on the
+	// same entry.
+	if entry.Seq == m.inspectorSeq && innerWidth == m.inspectorWidth && m.lastVersion == m.inspectorVersion {
 		return
 	}
 
@@ -594,6 +597,7 @@ func (m *Model) syncInspectorContent() {
 	}
 	m.inspectorSeq = entry.Seq
 	m.inspectorWidth = innerWidth
+	m.inspectorVersion = m.lastVersion
 }
 
 func (m Model) View() string {

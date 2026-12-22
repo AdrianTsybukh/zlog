@@ -62,3 +62,28 @@ func TestFilterMatches(t *testing.T) {
 		t.Fatal("expected non-matching regex to be filtered out")
 	}
 }
+
+func TestFilterMatchesStacktrace(t *testing.T) {
+	entry := LogEntry{
+		Level:      LevelError,
+		Message:    "panic in worker",
+		Raw:        `{"level":"error","msg":"panic in worker"}`,
+		Stacktrace: "\tgithub.com/app/billing/charge.go:88\n    caused by: sql.ErrConnDone",
+	}
+
+	// Regex matching only inside Stacktrace must match the parent entry.
+	if !(Filter{MinLevel: LevelError, Search: regexp.MustCompile(`charge\.go:88`)}).Matches(entry) {
+		t.Fatal("expected regex matching Stacktrace to match parent entry")
+	}
+	if !(Filter{Search: regexp.MustCompile(`ErrConnDone`)}).Matches(entry) {
+		t.Fatal("expected regex matching second Stacktrace line to match parent entry")
+	}
+	// MinLevel still applies even when Stacktrace matches.
+	if (Filter{MinLevel: LevelFatal, Search: regexp.MustCompile(`charge\.go:88`)}).Matches(entry) {
+		t.Fatal("expected entry below MinLevel to be rejected even when Stacktrace matches")
+	}
+	// Non-matching regex against both Raw and Stacktrace must be rejected.
+	if (Filter{Search: regexp.MustCompile(`does-not-exist`)}).Matches(entry) {
+		t.Fatal("expected non-matching regex to be rejected")
+	}
+}

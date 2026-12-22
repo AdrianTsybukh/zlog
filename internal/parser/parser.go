@@ -41,6 +41,7 @@ func (e *Engine) Parse(raw string) domain.LogEntry {
 		if len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t') {
 			entry.Level = e.lastLevel
 			entry.Message = strings.TrimRight(raw, "\r\n")
+			entry.IsContinuation = true
 		}
 	} else if entry.Level != domain.LevelUnknown {
 		e.lastLevel = entry.Level

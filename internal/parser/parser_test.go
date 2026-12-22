@@ -107,10 +107,16 @@ func TestEngineStacktraceLevelInheritance(t *testing.T) {
 	if first.Level != domain.LevelError {
 		t.Fatalf("first.Level = %v, want ERROR", first.Level)
 	}
+	if first.IsContinuation {
+		t.Errorf("first.IsContinuation = true, want false")
+	}
 
 	frame1 := eng.Parse("\tgithub.com/app/worker.go:42")
 	if frame1.Level != domain.LevelError {
 		t.Errorf("indented tab frame Level = %v, want inherited ERROR", frame1.Level)
+	}
+	if !frame1.IsContinuation {
+		t.Errorf("frame1.IsContinuation = false, want true")
 	}
 	if frame1.Message != "\tgithub.com/app/worker.go:42" {
 		t.Errorf("frame1.Message = %q, want preserved indentation", frame1.Message)
@@ -120,6 +126,9 @@ func TestEngineStacktraceLevelInheritance(t *testing.T) {
 	if frame2.Level != domain.LevelError {
 		t.Errorf("indented space frame Level = %v, want inherited ERROR", frame2.Level)
 	}
+	if !frame2.IsContinuation {
+		t.Errorf("frame2.IsContinuation = false, want true")
+	}
 	if frame2.Message != "    caused by timeout" {
 		t.Errorf("frame2.Message = %q, want trimmed CRLF", frame2.Message)
 	}
@@ -127,6 +136,14 @@ func TestEngineStacktraceLevelInheritance(t *testing.T) {
 	unindented := eng.Parse("standalone line without level")
 	if unindented.Level != domain.LevelUnknown {
 		t.Errorf("unindented line Level = %v, want UNKNOWN", unindented.Level)
+	}
+	if unindented.IsContinuation {
+		t.Errorf("unindented.IsContinuation = true, want false")
+	}
+
+	indentedJSON := eng.Parse(`  {"level":"info","msg":"indented json"}`)
+	if indentedJSON.IsContinuation {
+		t.Errorf("indentedJSON.IsContinuation = true, want false")
 	}
 }
 
