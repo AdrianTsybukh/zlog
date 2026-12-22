@@ -62,6 +62,7 @@ func ParseLevel(s string) (Level, error) {
 }
 
 type LogEntry struct {
+	Seq       uint64
 	Level     Level
 	Timestamp time.Time
 	Message   string

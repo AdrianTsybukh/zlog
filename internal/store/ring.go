@@ -33,12 +33,15 @@ func (r *RingBuffer) Add(entry domain.LogEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Assign a strictly monotonic Seq before storing so the TUI can pin its
+	// cursor to a specific entry across ring wrap-arounds while paused.
+	r.version++
+	entry.Seq = r.version
 	r.entries[r.head] = entry
 	r.head = (r.head + 1) % r.capacity
 	if r.count < r.capacity {
 		r.count++
 	}
-	r.version++
 }
 
 // Query returns all stored entries matching filter in chronological (oldest-first) order.

@@ -43,12 +43,51 @@ func TestRingBufferOrderAndEviction(t *testing.T) {
 
 	entries := rb.Query(domain.Filter{})
 	want := []string{"msg-3", "msg-4", "msg-5"}
+	wantSeq := []uint64{3, 4, 5}
 	if len(entries) != len(want) {
 		t.Fatalf("Query returned %d entries, want %d", len(entries), len(want))
 	}
 	for i, w := range want {
 		if entries[i].Message != w {
 			t.Errorf("entries[%d].Message = %q, want %q", i, entries[i].Message, w)
+		}
+		if entries[i].Seq != wantSeq[i] {
+			t.Errorf("entries[%d].Seq = %d, want %d", i, entries[i].Seq, wantSeq[i])
+		}
+	}
+}
+
+func TestRingBufferMonotonicSeqAcrossWrapAround(t *testing.T) {
+	const capacity = 4
+	rb := NewRingBuffer(capacity)
+
+	// Write enough entries to wrap the buffer multiple times.
+	for i := 1; i <= 15; i++ {
+		rb.Add(domain.LogEntry{
+			Level:   domain.LevelInfo,
+			Message: fmt.Sprintf("item-%d", i),
+			Raw:     fmt.Sprintf("INFO item-%d", i),
+		})
+
+		entries := rb.Query(domain.Filter{})
+		for j := 0; j < len(entries); j++ {
+			if entries[j].Seq == 0 {
+				t.Fatalf("after %d adds: entries[%d].Seq = 0, want > 0", i, j)
+			}
+			if j > 0 && entries[j].Seq <= entries[j-1].Seq {
+				t.Fatalf("after %d adds: Seq not strictly increasing at %d: %d <= %d", i, j, entries[j].Seq, entries[j-1].Seq)
+			}
+		}
+	}
+
+	got := rb.Query(domain.Filter{})
+	wantSeq := []uint64{12, 13, 14, 15}
+	if len(got) != len(wantSeq) {
+		t.Fatalf("Query returned %d entries, want %d", len(got), len(wantSeq))
+	}
+	for i, seq := range wantSeq {
+		if got[i].Seq != seq {
+			t.Errorf("got[%d].Seq = %d, want %d", i, got[i].Seq, seq)
 		}
 	}
 }
