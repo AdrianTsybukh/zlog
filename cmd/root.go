@@ -16,6 +16,7 @@ import (
 
 	"zlog/internal/domain"
 	"zlog/internal/parser"
+	"zlog/internal/redact"
 	"zlog/internal/source"
 	"zlog/internal/store"
 	"zlog/internal/ui"
@@ -36,6 +37,7 @@ type cliOptions struct {
 	search   string
 	watch    bool
 	plain    bool
+	redact   bool
 }
 
 func NewRootCmd() *cobra.Command {
@@ -55,6 +57,7 @@ func NewRootCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.search, "search", "s", "", "regex pattern to filter log lines")
 	cmd.Flags().BoolVarP(&opts.watch, "watch", "w", false, "follow file for newly appended log lines")
 	cmd.Flags().BoolVarP(&opts.plain, "plain", "p", false, "force plain stdout streaming mode even in an interactive terminal")
+	cmd.Flags().BoolVarP(&opts.redact, "redact", "r", false, "anonymize sensitive data (tokens, passwords, emails, IPs, high-entropy secrets)")
 
 	return cmd
 }
@@ -86,11 +89,16 @@ func run(opts *cliOptions) error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var redactor *redact.Redactor
+	if opts.redact {
+		redactor = redact.New()
+	}
+
 	// Use term.IsTerminal instead of ModeCharDevice because non-TTY character
 	// devices like /dev/null would otherwise falsely trigger interactive TUI mode.
 	useTUI := !opts.plain && term.IsTerminal(int(os.Stdout.Fd()))
 	if !useTUI {
-		return runPlain(sigCtx, src, filter, os.Stdout)
+		return runPlain(sigCtx, src, filter, os.Stdout, redactor)
 	}
 
 	var tty *os.File
@@ -100,12 +108,12 @@ func run(opts *cliOptions) error {
 		tty, err = os.Open("/dev/tty")
 		if err != nil {
 			// Fall back to plain mode when no controlling terminal is attached.
-			return runPlain(sigCtx, src, filter, os.Stdout)
+			return runPlain(sigCtx, src, filter, os.Stdout, redactor)
 		}
 		defer tty.Close()
 	}
 
-	return runTUI(sigCtx, src, filter, sourceLabel, tty)
+	return runTUI(sigCtx, src, filter, sourceLabel, tty, redactor)
 }
 
 func buildFilter(levelStr, searchStr string) (domain.Filter, error) {
@@ -128,9 +136,9 @@ func buildFilter(levelStr, searchStr string) (domain.Filter, error) {
 	}, nil
 }
 
-// runPlain streams directly from Source -> Parser -> Filter -> out without
+// runPlain streams directly from Source -> Redactor -> Parser -> Filter -> out without
 // allocating a RingBuffer, keeping memory O(1) for shell pipelines and redirects.
-func runPlain(ctx context.Context, src source.Source, filter domain.Filter, out io.Writer) error {
+func runPlain(ctx context.Context, src source.Source, filter domain.Filter, out io.Writer, redactor *redact.Redactor) error {
 	rawChan := make(chan string, streamBufferSize)
 	errChan := make(chan error, 1)
 
@@ -141,6 +149,11 @@ func runPlain(ctx context.Context, src source.Source, filter domain.Filter, out 
 
 	eng := parser.NewEngine()
 	for raw := range rawChan {
+		if redactor != nil {
+			// Redact raw lines before parsing so Raw, Message, Fields, and
+			// Stacktrace stay consistently masked and JSON remains valid.
+			raw = redactor.Redact(raw)
+		}
 		entry := eng.Parse(raw)
 		if !filter.Matches(entry) {
 			continue
@@ -156,12 +169,12 @@ func runPlain(ctx context.Context, src source.Source, filter domain.Filter, out 
 	return nil
 }
 
-func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, sourceLabel string, tty *os.File) error {
+func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, sourceLabel string, tty *os.File, redactor *redact.Redactor) error {
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
 	ring := store.NewRingBuffer(defaultRingCapacity)
-	model := ui.NewModel(ring, filter, sourceLabel)
+	model := ui.NewModel(ring, filter, sourceLabel, ui.WithRedacted(redactor != nil))
 
 	programOpts := []tea.ProgramOption{
 		tea.WithAltScreen(),
@@ -184,6 +197,11 @@ func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, 
 	go func() {
 		eng := parser.NewEngine()
 		for raw := range rawChan {
+			if redactor != nil {
+				// Redact before parsing so raw secrets never enter RingBuffer,
+				// regex search matches, or the JSON inspector.
+				raw = redactor.Redact(raw)
+			}
 			ring.Add(eng.Parse(raw))
 		}
 	}()

@@ -3,9 +3,11 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 
+	"zlog/internal/redact"
 	"zlog/internal/source"
 )
 
@@ -43,7 +45,7 @@ func TestRunPlainStreamsFilteredOutput(t *testing.T) {
 
 	var out bytes.Buffer
 	src := source.NewReaderSource(strings.NewReader(input))
-	if err := runPlain(context.Background(), src, filter, &out); err != nil {
+	if err := runPlain(context.Background(), src, filter, &out, nil); err != nil {
 		t.Fatalf("runPlain() error = %v", err)
 	}
 
@@ -54,9 +56,94 @@ func TestRunPlainStreamsFilteredOutput(t *testing.T) {
 	}
 }
 
+func TestRunPlainWithRedactor(t *testing.T) {
+	tok := "ghp_" + "9aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"
+	input := strings.Join([]string{
+		`{"time":"2026-05-10 10:00:00","level":"error","msg":"auth failed for alice@example.com from 192.168.1.5","api_key":"` + tok + `"}`,
+		`2026-05-10 10:00:01 WARN retry from 192.168.1.5 password=hunter2`,
+	}, "\n") + "\n"
+
+	filter, err := buildFilter("all", "")
+	if err != nil {
+		t.Fatalf("buildFilter() error = %v", err)
+	}
+
+	var out bytes.Buffer
+	src := source.NewReaderSource(strings.NewReader(input))
+	if err := runPlain(context.Background(), src, filter, &out, redact.New()); err != nil {
+		t.Fatalf("runPlain() error = %v", err)
+	}
+
+	got := out.String()
+	for _, secret := range []string{tok, "alice@example.com", "192.168.1.5", "hunter2"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("redacted output leaked %q:\n%s", secret, got)
+		}
+	}
+	for _, placeholder := range []string{"[EMAIL_1]", "[IP_1]", "[TOKEN_1]", "[SECRET_1]"} {
+		if !strings.Contains(got, placeholder) {
+			t.Errorf("redacted output missing %q:\n%s", placeholder, got)
+		}
+	}
+}
+
+func TestRootCommandRedactPlainCLI(t *testing.T) {
+	tok := "AKIA" + "IOSFODNN7EXAMPLE"
+	tmp, err := os.CreateTemp(t.TempDir(), "zlog-redact-*.log")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	content := "2026-05-10 10:00:00 ERROR aws_key=" + tok + " email=bob@example.com ip=10.20.30.40\n"
+	if _, err := tmp.WriteString(content); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Capture os.Stdout while executing `zlog -f <file> --redact -p`.
+	origStdout := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = wPipe
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+	})
+
+	root := NewRootCmd()
+	root.SetArgs([]string{"-f", tmp.Name(), "--redact", "-p"})
+	runErr := root.Execute()
+	_ = wPipe.Close()
+	os.Stdout = origStdout
+
+	var out bytes.Buffer
+	if _, err := out.ReadFrom(rPipe); err != nil {
+		t.Fatalf("ReadFrom pipe: %v", err)
+	}
+	_ = rPipe.Close()
+
+	if runErr != nil {
+		t.Fatalf("root.Execute() error = %v", runErr)
+	}
+
+	got := out.String()
+	for _, secret := range []string{tok, "bob@example.com", "10.20.30.40"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("CLI --redact -p leaked %q:\n%s", secret, got)
+		}
+	}
+	for _, placeholder := range []string{"[TOKEN_1]", "[EMAIL_1]", "[IP_1]"} {
+		if !strings.Contains(got, placeholder) {
+			t.Errorf("CLI --redact -p missing %q:\n%s", placeholder, got)
+		}
+	}
+}
+
 func TestRootCommandFlags(t *testing.T) {
 	cmd := NewRootCmd()
-	for _, flag := range []string{"file", "level", "search", "watch", "plain"} {
+	for _, flag := range []string{"file", "level", "search", "watch", "plain", "redact"} {
 		if cmd.Flags().Lookup(flag) == nil {
 			t.Errorf("expected flag --%s to be registered", flag)
 		}

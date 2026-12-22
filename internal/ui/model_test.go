@@ -719,6 +719,23 @@ func TestInspectorStacktraceAndLiveUpdates(t *testing.T) {
 	}
 }
 
+func TestRedactedStatusBarBadge(t *testing.T) {
+	ring := store.NewRingBuffer(10)
+	plain := NewModel(ring, domain.Filter{}, "stdin")
+	if strings.Contains(ansi.Strip(plain.renderStatusBar()), "REDACTED") {
+		t.Fatalf("status bar should not show REDACTED by default: %q", ansi.Strip(plain.renderStatusBar()))
+	}
+
+	redacted := NewModel(ring, domain.Filter{}, "stdin", WithRedacted(true))
+	bar := ansi.Strip(redacted.renderStatusBar())
+	if !strings.Contains(bar, "REDACTED") {
+		t.Fatalf("expected REDACTED badge in status bar, got %q", bar)
+	}
+	if strings.Contains(bar, "\n") {
+		t.Fatalf("status bar with REDACTED badge must stay single-line: %q", bar)
+	}
+}
+
 func TestFormatEntryPlainLocalTime(t *testing.T) {
 	ts := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
 	entry := domain.LogEntry{

@@ -62,6 +62,7 @@ type Model struct {
 	ready  bool
 
 	autoScroll    bool
+	redacted      bool
 	searching     bool
 	searchPattern string
 	statusErr     string
@@ -72,7 +73,17 @@ type Model struct {
 	renderCount  uint64
 }
 
-func NewModel(ring *store.RingBuffer, initialFilter domain.Filter, sourceLabel string) Model {
+// ModelOption configures optional UI state on a Model.
+type ModelOption func(*Model)
+
+// WithRedacted toggles the REDACTED indicator badge in the TUI status bar.
+func WithRedacted(enabled bool) ModelOption {
+	return func(m *Model) {
+		m.redacted = enabled
+	}
+}
+
+func NewModel(ring *store.RingBuffer, initialFilter domain.Filter, sourceLabel string, opts ...ModelOption) Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "regex..."
@@ -97,6 +108,11 @@ func NewModel(ring *store.RingBuffer, initialFilter domain.Filter, sourceLabel s
 		autoScroll:    true,
 		searchPattern: initialPattern,
 		filterDirty:   true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&m)
+		}
 	}
 	m.resizeInspectorVP()
 	return m
@@ -772,6 +788,9 @@ func (m Model) renderStatusBar() string {
 	}
 
 	left := sourceSeg + levelSeg
+	if m.redacted {
+		left += statusRedactedStyle.Render("REDACTED")
+	}
 	right := statsSeg + modeSeg
 
 	avail := width - lipgloss.Width(left) - lipgloss.Width(right)

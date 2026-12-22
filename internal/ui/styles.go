@@ -101,6 +101,11 @@ var (
 				Foreground(lipgloss.Color("222")).
 				Bold(true).
 				Padding(0, 1)
+	statusRedactedStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("53")).
+				Foreground(lipgloss.Color("219")).
+				Bold(true).
+				Padding(0, 1)
 )
 
 // FormatEntryPlain formats a log entry without ANSI escapes for plain/pipe mode.
