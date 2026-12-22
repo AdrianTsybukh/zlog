@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"zlog/internal/domain"
 	"zlog/internal/store"
@@ -19,6 +21,10 @@ import (
 // on a fixed tick decouples high-throughput log ingestion from Bubbletea's
 // message loop, avoiding the UI freezes caused by sending a tea.Msg per line.
 const tickInterval = 100 * time.Millisecond
+
+// inspectorHeightPercent allocates ~45% of terminal height to the bottom
+// inspector drawer when open, leaving the upper ~55% for live log browsing.
+const inspectorHeightPercent = 45
 
 type tickMsg time.Time
 
@@ -33,7 +39,21 @@ type Model struct {
 	sourceLabel string
 	filter      domain.Filter
 
-	viewport    viewport.Model
+	// Virtualized log list state: keeping filtered entries in memory and only
+	// styling the visible rows starting at topIdx keeps cursor movement O(height)
+	// even with 50,000 buffered entries.
+	filtered    []domain.LogEntry
+	selectedIdx int
+	selectedSeq uint64
+	topIdx      int
+
+	// Split-pane inspector state.
+	inspectorOpen  bool
+	inspectorFocus bool
+	inspectorVP    viewport.Model
+	inspectorSeq   uint64
+	inspectorWidth int
+
 	searchInput textinput.Model
 
 	width  int
@@ -65,13 +85,11 @@ func NewModel(ring *store.RingBuffer, initialFilter domain.Filter, sourceLabel s
 		ti.SetValue(initialPattern)
 	}
 
-	vp := viewport.New(80, 23)
-
-	return Model{
+	m := Model{
 		ring:          ring,
 		sourceLabel:   sourceLabel,
 		filter:        initialFilter,
-		viewport:      vp,
+		inspectorVP:   viewport.New(76, 8),
 		searchInput:   ti,
 		width:         80,
 		height:        24,
@@ -79,6 +97,8 @@ func NewModel(ring *store.RingBuffer, initialFilter domain.Filter, sourceLabel s
 		searchPattern: initialPattern,
 		filterDirty:   true,
 	}
+	m.resizeInspectorVP()
+	return m
 }
 
 func (m Model) Init() tea.Cmd {
@@ -94,29 +114,22 @@ func tickCmd() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		widthChanged := msg.Width != m.width
 		m.width = msg.Width
 		m.height = msg.Height
-		// Reserve a single row at the bottom for the compact status bar.
-		vpHeight := msg.Height - 1
-		if vpHeight < 1 {
-			vpHeight = 1
-		}
-		m.viewport.Width = msg.Width
-		m.viewport.Height = vpHeight
 		m.ready = true
+		m.resizeInspectorVP()
 
-		// Re-render on width changes so wrapped log lines reflow to the new viewport width.
-		if widthChanged || m.filterDirty || m.ring.Version() != m.lastVersion {
-			m.refreshViewport()
-		} else if m.autoScroll {
-			m.viewport.GotoBottom()
+		if m.filterDirty || m.ring.Version() != m.lastVersion {
+			m.refreshData()
+		} else {
+			m.ensureSelectionVisible(m.listHeight())
+			m.syncInspectorIfOpen()
 		}
 		return m, nil
 
 	case tickMsg:
 		if m.ring.Version() != m.lastVersion || m.filterDirty {
-			m.refreshViewport()
+			m.refreshData()
 		}
 		return m, tickCmd()
 
@@ -136,7 +149,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
-	// Ctrl+C always exits cleanly regardless of search input focus.
+	// Ctrl+C always exits cleanly regardless of search or inspector focus.
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
@@ -152,13 +165,13 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.searchPattern = ""
 				m.statusErr = ""
 				m.filterDirty = true
-				m.refreshViewport()
+				m.refreshData()
 				return m, nil
 			}
 			re, err := regexp.Compile(pattern)
 			if err != nil {
 				// Keep the last working search filter intact so an in-progress typo
-				// does not blank the viewport or crash the TUI.
+				// does not blank the list or crash the TUI.
 				m.statusErr = fmt.Sprintf("invalid regex: %v", err)
 				return m, nil
 			}
@@ -166,7 +179,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.searchPattern = pattern
 			m.statusErr = ""
 			m.filterDirty = true
-			m.refreshViewport()
+			m.refreshData()
 			return m, nil
 
 		case "esc":
@@ -193,76 +206,547 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.searchInput.CursorEnd()
 		return m, m.searchInput.Focus()
 
-	case "g":
-		m.viewport.GotoTop()
-		m.autoScroll = false
+	case "enter":
+		if m.inspectorOpen {
+			m.closeInspector()
+		} else if len(m.filtered) > 0 {
+			m.openInspector()
+		}
 		return m, nil
 
-	case "G", "shift+g":
-		// Return immediately without passing msg to viewport.Update so autoScroll
-		// stays enabled and is not cleared by post-scroll bottom checks.
-		m.viewport.GotoBottom()
-		m.autoScroll = true
+	case "esc":
+		if m.inspectorOpen {
+			m.closeInspector()
+		}
+		return m, nil
+
+	case "tab":
+		if m.inspectorOpen {
+			m.inspectorFocus = !m.inspectorFocus
+		}
 		return m, nil
 
 	case "0", "1", "2", "3", "4", "5", "6":
 		m.filter.MinLevel = domain.Level(key[0] - '0')
 		m.filterDirty = true
-		m.refreshViewport()
+		m.refreshData()
 		return m, nil
 
 	case "l":
 		m.filter.MinLevel = (m.filter.MinLevel + 1) % (domain.LevelFatal + 1)
 		m.filterDirty = true
-		m.refreshViewport()
+		m.refreshData()
+		return m, nil
+	}
+
+	// Route scrolling keys to the inspector viewport only when the inspector
+	// pane is open and explicitly focused via Tab; otherwise keep focus on the
+	// log list so j/k lets users step through logs while inspecting live.
+	if m.inspectorOpen && m.inspectorFocus {
+		switch key {
+		case "g":
+			m.inspectorVP.GotoTop()
+			return m, nil
+		case "G", "shift+g":
+			m.inspectorVP.GotoBottom()
+			return m, nil
+		case "up", "k", "down", "j", "pgup", "pgdown":
+			var cmd tea.Cmd
+			m.inspectorVP, cmd = m.inspectorVP.Update(msg)
+			return m, cmd
+		}
+		return m, nil
+	}
+
+	switch key {
+	case "g":
+		m.autoScroll = false
+		if len(m.filtered) > 0 {
+			m.selectedIdx = 0
+			m.selectedSeq = m.filtered[0].Seq
+			m.topIdx = 0
+			m.syncInspectorIfOpen()
+		}
 		return m, nil
 
-	case "up", "k", "down", "j", "pgup", "pgdown":
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
-		if !m.viewport.AtBottom() {
-			m.autoScroll = false
+	case "G", "shift+g":
+		m.autoScroll = true
+		if len(m.filtered) > 0 {
+			m.selectedIdx = len(m.filtered) - 1
+			m.selectedSeq = m.filtered[m.selectedIdx].Seq
+			m.ensureSelectionVisible(m.listHeight())
+			m.syncInspectorIfOpen()
 		}
-		return m, cmd
+		return m, nil
+
+	case "up", "k":
+		m.moveCursor(-1, true)
+		return m, nil
+
+	case "down", "j":
+		m.moveCursor(1, false)
+		return m, nil
+
+	case "pgup":
+		m.moveCursor(-m.pageStep(), true)
+		return m, nil
+
+	case "pgdown":
+		m.moveCursor(m.pageStep(), false)
+		return m, nil
 	}
 
 	return m, nil
 }
 
-func (m *Model) refreshViewport() {
+func (m *Model) moveCursor(delta int, pause bool) {
+	if pause {
+		m.autoScroll = false
+	}
+	if len(m.filtered) == 0 {
+		return
+	}
+
+	next := m.selectedIdx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.filtered) {
+		next = len(m.filtered) - 1
+	}
+
+	m.selectedIdx = next
+	m.selectedSeq = m.filtered[m.selectedIdx].Seq
+	m.ensureSelectionVisible(m.listHeight())
+	m.syncInspectorIfOpen()
+}
+
+func (m Model) pageStep() int {
+	step := m.listHeight() - 1
+	if step < 1 {
+		return 1
+	}
+	return step
+}
+
+func (m *Model) openInspector() {
+	m.inspectorOpen = true
+	// Keep focus on the log list on open so j/k updates the inspector live.
+	m.inspectorFocus = false
+	m.resizeInspectorVP()
+	m.ensureSelectionVisible(m.listHeight())
+	// Reset inspectorSeq so opening always loads content and scrolls to top.
+	m.inspectorSeq = 0
+	m.syncInspectorContent()
+}
+
+func (m *Model) closeInspector() {
+	m.inspectorOpen = false
+	m.inspectorFocus = false
+	m.ensureSelectionVisible(m.listHeight())
+}
+
+func (m *Model) refreshData() {
 	// Capture version before Query so entries added concurrently during Query
 	// still trigger a follow-up refresh on the next tick rather than being missed.
 	version := m.ring.Version()
 	entries := m.ring.Query(m.filter)
+	prevSelectedIdx := m.selectedIdx
+	prevTopIdx := m.topIdx
+
+	m.filtered = entries
 	m.matchedCount = len(entries)
 
-	var b strings.Builder
-	for i, entry := range entries {
-		if i > 0 {
-			b.WriteByte('\n')
+	if len(entries) == 0 {
+		m.selectedIdx = 0
+		m.selectedSeq = 0
+		m.topIdx = 0
+	} else if m.autoScroll {
+		m.selectedIdx = len(entries) - 1
+		m.selectedSeq = entries[m.selectedIdx].Seq
+	} else {
+		// Pin the cursor to selectedSeq via binary search (Seq is strictly
+		// monotonic in chronological query order) so ring wrap-around evictions
+		// do not silently move selection onto a different entry while paused.
+		if m.selectedSeq != 0 {
+			idx := sort.Search(len(entries), func(i int) bool {
+				return entries[i].Seq >= m.selectedSeq
+			})
+			if idx >= len(entries) {
+				idx = len(entries) - 1
+			}
+			m.selectedIdx = idx
+		} else if m.selectedIdx >= len(entries) {
+			m.selectedIdx = len(entries) - 1
 		}
-		b.WriteString(FormatEntryWrapped(entry, m.viewport.Width))
+		if m.selectedIdx < 0 {
+			m.selectedIdx = 0
+		}
+		m.selectedSeq = entries[m.selectedIdx].Seq
+
+		// Preserve relative viewport offset so wrap-around evictions above the
+		// visible window keep the pinned entry visually stationary.
+		if prevSelectedIdx >= prevTopIdx {
+			offset := prevSelectedIdx - prevTopIdx
+			if m.selectedIdx >= offset {
+				m.topIdx = m.selectedIdx - offset
+			} else {
+				m.topIdx = 0
+			}
+		}
 	}
 
-	m.viewport.SetContent(b.String())
-	if m.autoScroll {
-		m.viewport.GotoBottom()
-	}
+	m.ensureSelectionVisible(m.listHeight())
+	m.syncInspectorIfOpen()
 
 	m.lastVersion = version
 	m.filterDirty = false
 	m.renderCount++
 }
 
+func (m Model) effectiveWidth() int {
+	if m.width <= 0 {
+		return 80
+	}
+	return m.width
+}
+
+func (m Model) effectiveHeight() int {
+	if m.height <= 0 {
+		return 24
+	}
+	return m.height
+}
+
+// paneHeights divides terminal height between the log list, optional inspector
+// drawer, and single-line status bar so total rendered rows never exceed height.
+func (m Model) paneHeights() (listHeight, inspectorHeight int) {
+	totalHeight := m.effectiveHeight()
+	// Reserve 1 row at the bottom for the compact status bar.
+	bodyHeight := totalHeight - 1
+	if bodyHeight < 1 {
+		return 0, 0
+	}
+	if !m.inspectorOpen || bodyHeight == 1 {
+		return bodyHeight, 0
+	}
+
+	inspectorHeight = (totalHeight * inspectorHeightPercent) / 100
+	// Prefer at least 4 rows (top border + 2 content rows + bottom border)
+	// whenever the terminal is tall enough, while always keeping >=1 list row.
+	minInspector := 4
+	if bodyHeight < minInspector+1 {
+		minInspector = bodyHeight - 1
+	}
+	if inspectorHeight < minInspector {
+		inspectorHeight = minInspector
+	}
+	if inspectorHeight > bodyHeight-1 {
+		inspectorHeight = bodyHeight - 1
+	}
+
+	listHeight = bodyHeight - inspectorHeight
+	return listHeight, inspectorHeight
+}
+
+func (m Model) listHeight() int {
+	lh, _ := m.paneHeights()
+	return lh
+}
+
+func (m Model) inspectorInnerWidth() int {
+	w := m.effectiveWidth()
+	// Reserve 4 columns for left/right borders plus 1-space padding ("│ " and " │").
+	if w >= 6 {
+		return w - 4
+	}
+	return w
+}
+
+func (m *Model) resizeInspectorVP() {
+	_, inspectorHeight := m.paneHeights()
+	m.inspectorVP.Width = m.inspectorInnerWidth()
+	switch {
+	case inspectorHeight >= 3:
+		// Subtract 2 rows for top header border and bottom border.
+		m.inspectorVP.Height = inspectorHeight - 2
+	case inspectorHeight == 2:
+		// Subtract 1 row for top header border; omit bottom border on tiny heights.
+		m.inspectorVP.Height = 1
+	default:
+		m.inspectorVP.Height = 0
+	}
+}
+
+func (m Model) entryLines(idx int, width int) []string {
+	selected := idx == m.selectedIdx
+	listFocused := !m.inspectorOpen || !m.inspectorFocus
+	return FormatEntryRow(m.filtered[idx], width, selected, listFocused)
+}
+
+// ensureSelectionVisible adjusts topIdx in O(listHeight) time so selectedIdx is
+// visible within listHeight wrapped rows without measuring off-screen entries.
+func (m *Model) ensureSelectionVisible(listHeight int) {
+	if len(m.filtered) == 0 || listHeight <= 0 {
+		m.topIdx = 0
+		return
+	}
+
+	if m.selectedIdx < 0 {
+		m.selectedIdx = 0
+	}
+	if m.selectedIdx >= len(m.filtered) {
+		m.selectedIdx = len(m.filtered) - 1
+	}
+
+	width := m.effectiveWidth()
+
+	if m.autoScroll {
+		m.topIdx = m.topIdxEndingAt(m.selectedIdx, listHeight, width)
+		return
+	}
+
+	if m.topIdx < 0 {
+		m.topIdx = 0
+	}
+	if m.topIdx >= len(m.filtered) {
+		m.topIdx = len(m.filtered) - 1
+	}
+
+	if m.selectedIdx < m.topIdx {
+		m.topIdx = m.selectedIdx
+	} else {
+		rows := 0
+		fits := true
+		for i := m.topIdx; i <= m.selectedIdx; i++ {
+			rows += len(m.entryLines(i, width))
+			if rows > listHeight {
+				fits = false
+				break
+			}
+		}
+		if !fits {
+			m.topIdx = m.topIdxEndingAt(m.selectedIdx, listHeight, width)
+		}
+	}
+
+	// If shrinking filtered results or growing terminal height left unused space
+	// at the bottom while earlier entries exist above topIdx, pull topIdx back.
+	if m.topIdx > 0 {
+		used := 0
+		for i := m.topIdx; i < len(m.filtered) && used < listHeight; i++ {
+			used += len(m.entryLines(i, width))
+		}
+		for m.topIdx > 0 && used < listHeight {
+			prevRows := len(m.entryLines(m.topIdx-1, width))
+			if used+prevRows > listHeight {
+				break
+			}
+			used += prevRows
+			m.topIdx--
+		}
+	}
+}
+
+// topIdxEndingAt walks backward from anchorIdx until prepending another entry
+// would exceed listHeight visual rows. Bounded to at most listHeight steps.
+func (m Model) topIdxEndingAt(anchorIdx, listHeight, width int) int {
+	rows := len(m.entryLines(anchorIdx, width))
+	top := anchorIdx
+	for top > 0 && rows < listHeight {
+		prevRows := len(m.entryLines(top-1, width))
+		if rows+prevRows > listHeight {
+			break
+		}
+		rows += prevRows
+		top--
+	}
+	return top
+}
+
+func (m *Model) syncInspectorIfOpen() {
+	if m.inspectorOpen {
+		m.syncInspectorContent()
+	}
+}
+
+func (m *Model) syncInspectorContent() {
+	innerWidth := m.inspectorInnerWidth()
+	if len(m.filtered) == 0 || m.selectedIdx < 0 || m.selectedIdx >= len(m.filtered) {
+		m.inspectorVP.SetContent(inspectorMutedStyle.Render("No log entry selected"))
+		m.inspectorVP.GotoTop()
+		m.inspectorSeq = 0
+		m.inspectorWidth = innerWidth
+		return
+	}
+
+	entry := m.filtered[m.selectedIdx]
+	// Avoid re-marshaling JSON or resetting scroll when the same entry remains
+	// selected across incoming background ticks at the same width.
+	if entry.Seq == m.inspectorSeq && innerWidth == m.inspectorWidth {
+		return
+	}
+
+	entryChanged := entry.Seq != m.inspectorSeq
+	m.inspectorVP.SetContent(FormatInspectorBody(entry, innerWidth))
+	if entryChanged {
+		m.inspectorVP.GotoTop()
+	}
+	m.inspectorSeq = entry.Seq
+	m.inspectorWidth = innerWidth
+}
+
 func (m Model) View() string {
-	return m.viewport.View() + "\n" + m.renderStatusBar()
+	listHeight, inspectorHeight := m.paneHeights()
+	statusBar := m.renderStatusBar()
+	if listHeight <= 0 {
+		return statusBar
+	}
+
+	listView := m.renderList(listHeight)
+	if inspectorHeight > 0 {
+		return listView + "\n" + m.renderInspector(inspectorHeight) + "\n" + statusBar
+	}
+	return listView + "\n" + statusBar
+}
+
+func (m Model) renderList(listHeight int) string {
+	if listHeight <= 0 {
+		return ""
+	}
+
+	width := m.effectiveWidth()
+	lines := make([]string, 0, listHeight)
+
+	for i := m.topIdx; i < len(m.filtered) && len(lines) < listHeight; i++ {
+		for _, l := range m.entryLines(i, width) {
+			if len(lines) >= listHeight {
+				break
+			}
+			lines = append(lines, l)
+		}
+	}
+
+	for len(lines) < listHeight {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderInspector(inspectorHeight int) string {
+	if inspectorHeight <= 0 {
+		return ""
+	}
+
+	width := m.effectiveWidth()
+	borderStyle := inspectorUnfocusedBorderStyle
+	if m.inspectorFocus {
+		borderStyle = inspectorFocusedBorderStyle
+	}
+
+	header := m.renderInspectorHeader(width, borderStyle)
+	if inspectorHeight == 1 {
+		return header
+	}
+
+	bodyHeight := 1
+	if inspectorHeight >= 3 {
+		bodyHeight = inspectorHeight - 2
+	}
+
+	rawLines := strings.Split(m.inspectorVP.View(), "\n")
+	if len(rawLines) > bodyHeight {
+		rawLines = rawLines[:bodyHeight]
+	}
+	for len(rawLines) < bodyHeight {
+		rawLines = append(rawLines, "")
+	}
+
+	innerWidth := m.inspectorInnerWidth()
+	useSideBorders := width >= 6
+	leftBorder := borderStyle.Render("│") + " "
+	rightBorder := " " + borderStyle.Render("│")
+
+	bodyLines := make([]string, bodyHeight)
+	for i, line := range rawLines {
+		line = ansi.Truncate(line, innerWidth, "")
+		if pad := innerWidth - lipgloss.Width(line); pad > 0 {
+			line += strings.Repeat(" ", pad)
+		}
+		if useSideBorders {
+			bodyLines[i] = leftBorder + line + rightBorder
+		} else {
+			bodyLines[i] = line
+		}
+	}
+
+	if inspectorHeight == 2 {
+		return header + "\n" + bodyLines[0]
+	}
+
+	var bottom string
+	if width >= 2 {
+		bottom = borderStyle.Render("╰" + strings.Repeat("─", width-2) + "╯")
+	} else {
+		bottom = borderStyle.Render("─")
+	}
+
+	return header + "\n" + strings.Join(bodyLines, "\n") + "\n" + bottom
+}
+
+func (m Model) renderInspectorHeader(width int, borderStyle lipgloss.Style) string {
+	var meta string
+	if len(m.filtered) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.filtered) {
+		entry := m.filtered[m.selectedIdx]
+		seqPart := inspectorMetaSeqStyle.Render(fmt.Sprintf("#%d", entry.Seq))
+		lvlPart := levelStyle(entry.Level).Render(entry.Level.String())
+		ts := strings.TrimSpace(formatTimestamp(entry))
+		if ts != "" {
+			meta = seqPart + " " + timestampStyle.Render(ts) + " " + lvlPart
+		} else {
+			meta = seqPart + " " + lvlPart
+		}
+	} else {
+		meta = inspectorMutedStyle.Render("Inspector")
+	}
+
+	if width < 6 {
+		return ansi.Truncate(meta, width, "")
+	}
+
+	hintText := "Tab: focus inspector | Enter/Esc: close"
+	if m.inspectorFocus {
+		hintText = "Tab: focus list | Enter/Esc: close"
+	}
+	hint := inspectorHintStyle.Render(hintText)
+
+	// Subtract 6 columns for "╭─ " on the left and " ─╮" on the right.
+	avail := width - 6
+	metaW := lipgloss.Width(meta)
+	hintW := lipgloss.Width(hint)
+
+	var mid string
+	switch {
+	case metaW+hintW+3 <= avail:
+		dashCount := avail - metaW - hintW - 2
+		mid = meta + " " + borderStyle.Render(strings.Repeat("─", dashCount)) + " " + hint
+	case metaW+2 <= avail:
+		dashCount := avail - metaW - 1
+		mid = meta + " " + borderStyle.Render(strings.Repeat("─", dashCount))
+	case metaW == avail:
+		mid = meta
+	default:
+		mid = ansi.Truncate(meta, avail, "")
+		if rem := avail - lipgloss.Width(mid); rem > 0 {
+			mid += borderStyle.Render(strings.Repeat("─", rem))
+		}
+	}
+
+	return borderStyle.Render("╭─") + " " + mid + " " + borderStyle.Render("─╮")
 }
 
 func (m Model) renderStatusBar() string {
-	width := m.width
-	if width <= 0 {
-		width = 80
-	}
+	width := m.effectiveWidth()
 
 	sourceText := m.sourceLabel
 	if sourceText == "" {

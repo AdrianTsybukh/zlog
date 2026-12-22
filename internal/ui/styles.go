@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,6 +17,8 @@ const (
 )
 
 var (
+	selectedRowBg = lipgloss.Color("237")
+
 	timestampStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	separatorStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
 	fieldsStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
@@ -28,11 +31,37 @@ var (
 	fatalLevelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
 	unknownLevelStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 
-	traceMsgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
-	debugMsgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
-	warnMsgStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("222"))
-	errorMsgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	fatalMsgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
+	traceMsgStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
+	debugMsgStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
+	defaultMsgStyle = lipgloss.NewStyle()
+	warnMsgStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("222"))
+	errorMsgStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	fatalMsgStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
+
+	selectedMarkerFocusedStyle = lipgloss.NewStyle().
+					Foreground(lipgloss.Color("81")).
+					Background(selectedRowBg).
+					Bold(true)
+	selectedMarkerUnfocusedStyle = lipgloss.NewStyle().
+					Foreground(lipgloss.Color("244")).
+					Background(selectedRowBg).
+					Bold(true)
+	selectedContMarkerStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("240")).
+				Background(selectedRowBg)
+
+	inspectorFocusedBorderStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
+	inspectorUnfocusedBorderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	inspectorMetaSeqStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
+	inspectorHintStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	inspectorSectionStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
+	inspectorMutedStyle           = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+
+	jsonKeyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
+	jsonStringStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
+	jsonNumberStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	jsonBoolStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("177"))
+	jsonNullStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 
 	statusBarStyle = lipgloss.NewStyle().
 			Background(lipgloss.Color("236")).
@@ -85,7 +114,7 @@ func FormatEntry(e domain.LogEntry) string {
 	ts := timestampStyle.Render(formatTimestamp(e))
 	sep := separatorStyle.Render(" | ")
 	lvl := levelStyle(e.Level).Render(fmt.Sprintf("%-7s", e.Level.String()))
-	msg := formatMessage(e.Level, sanitizeMessage(e.Message))
+	msg := messageStyle(e.Level).Render(sanitizeMessage(e.Message))
 
 	extra := formatFields(e.Fields)
 	if extra != "" {
@@ -103,6 +132,302 @@ func FormatEntryWrapped(e domain.LogEntry, width int) string {
 		return line
 	}
 	return lipgloss.NewStyle().Width(width).Render(line)
+}
+
+// FormatEntryRow renders a single log entry into wrapped visual lines for the
+// virtualized log list.
+//
+// Wrapping is always performed on the background-free FormatEntry output first:
+// cellbuf.Wrap disables word breaking on spaces when an active background SGR
+// style is present (hasBlankStyle requires style.Bg == nil), which would cause
+// selected rows to break on date hyphens instead of spaces and change line
+// counts. Applying the selected background per physical line afterward guarantees
+// identical line breaks and heights whether a row is selected or not.
+func FormatEntryRow(e domain.LogEntry, width int, selected bool, listFocused bool) []string {
+	line := FormatEntry(e)
+
+	// Reserve 2 columns for the cursor gutter ("> " or "  ") when width allows.
+	useGutter := width <= 0 || width >= 4
+	contentWidth := width
+	if useGutter && width > 0 {
+		contentWidth = width - 2
+	}
+
+	wrapped := line
+	if contentWidth > 0 {
+		wrapped = lipgloss.NewStyle().Width(contentWidth).Render(line)
+	}
+
+	lines := strings.Split(wrapped, "\n")
+	if selected {
+		for i := range lines {
+			lines[i] = applyLineBackground(lines[i], selectedRowBg, contentWidth)
+		}
+	}
+
+	if !useGutter {
+		return lines
+	}
+
+	firstPrefix := "  "
+	contPrefix := "  "
+	if selected {
+		markerStyle := selectedMarkerFocusedStyle
+		if !listFocused {
+			markerStyle = selectedMarkerUnfocusedStyle
+		}
+		firstPrefix = markerStyle.Render("> ")
+		contPrefix = selectedContMarkerStyle.Render("  ")
+	}
+
+	for i := range lines {
+		if i == 0 {
+			lines[i] = firstPrefix + lines[i]
+		} else {
+			lines[i] = contPrefix + lines[i]
+		}
+	}
+	return lines
+}
+
+// applyLineBackground pads a single wrapped physical line to width and applies
+// bg across the entire line, re-emitting the background SGR after any inner
+// ANSI reset so foreground severity styles remain intact without dropping bg.
+func applyLineBackground(line string, bg lipgloss.Color, width int) string {
+	if width > 0 {
+		if pad := width - lipgloss.Width(line); pad > 0 {
+			line += strings.Repeat(" ", pad)
+		}
+	}
+
+	bgOpen, bgClose := bgSequences(bg)
+	if bgOpen == "" {
+		return line
+	}
+
+	styled := reapplyBgAfterResets(line, bgOpen)
+	styled = strings.TrimSuffix(styled, bgOpen)
+	return bgOpen + styled + bgClose
+}
+
+// bgSequences extracts the active terminal profile's open/close SGR sequences
+// for bg via lipgloss so Ascii/ANSI/ANSI256/TrueColor profiles are all honored.
+func bgSequences(bg lipgloss.Color) (openSeq, closeSeq string) {
+	probe := lipgloss.NewStyle().Background(bg).Render("X")
+	idx := strings.IndexByte(probe, 'X')
+	if idx < 0 {
+		return "", ""
+	}
+	return probe[:idx], probe[idx+1:]
+}
+
+func reapplyBgAfterResets(s, bgOpen string) string {
+	if !strings.Contains(s, "\x1b[") {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + len(bgOpen)*4)
+
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			// Scan CSI sequence "\x1b[<params><final>".
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				b.WriteString(s[i : j+1])
+				if s[j] == 'm' && sgrResetsBackground(s[i+2:j]) {
+					b.WriteString(bgOpen)
+				}
+				i = j + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func sgrResetsBackground(params string) bool {
+	if params == "" {
+		return true
+	}
+	parts := strings.Split(params, ";")
+	for i := 0; i < len(parts); i++ {
+		switch parts[i] {
+		case "38", "48":
+			// Skip extended color arguments (5;N or 2;R;G;B) so a 0 channel value
+			// is never mistaken for an SGR reset.
+			if i+1 < len(parts) {
+				switch parts[i+1] {
+				case "5":
+					i += 2
+				case "2":
+					i += 4
+				}
+			}
+		case "", "0", "49":
+			return true
+		}
+	}
+	return false
+}
+
+// FormatInspectorBody renders the inspector pane body for a log entry.
+// Valid JSON raw lines are pretty-printed and syntax-highlighted; plain text
+// or stacktrace lines show Message, pretty-printed Fields (if any), and Raw.
+func FormatInspectorBody(e domain.LogEntry, width int) string {
+	rawTrimmed := strings.TrimSpace(e.Raw)
+	if rawTrimmed != "" && json.Valid([]byte(rawTrimmed)) {
+		if pretty, ok := prettyJSON(rawTrimmed); ok {
+			return wrapInspectorLines(colorizeJSON(pretty), width)
+		}
+	}
+
+	var sections []string
+
+	msgBody := sanitizeMessage(e.Message)
+	if msgBody == "" {
+		msgBody = inspectorMutedStyle.Render("(empty)")
+	}
+	sections = append(sections, inspectorSectionStyle.Render("Message")+"\n"+wrapInspectorLines(msgBody, width))
+
+	if len(e.Fields) > 0 {
+		fieldsBody := formatInspectorFields(e.Fields)
+		sections = append(sections, inspectorSectionStyle.Render("Fields")+"\n"+wrapInspectorLines(fieldsBody, width))
+	}
+
+	rawBody := strings.ReplaceAll(e.Raw, "\r", "")
+	if rawBody == "" {
+		rawBody = inspectorMutedStyle.Render("(empty)")
+	}
+	sections = append(sections, inspectorSectionStyle.Render("Raw")+"\n"+wrapInspectorLines(rawBody, width))
+
+	return strings.Join(sections, "\n\n")
+}
+
+func prettyJSON(raw string) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	// UseNumber preserves exact integer/float formatting instead of float64 scientific notation.
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return "", false
+	}
+	b, err := json.MarshalIndent(val, "", "  ")
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+func formatInspectorFields(fields map[string]any) string {
+	b, err := json.MarshalIndent(fields, "", "  ")
+	if err == nil {
+		return colorizeJSON(string(b))
+	}
+
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var sb strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(jsonKeyStyle.Render(k))
+		sb.WriteString(": ")
+		fmt.Fprintf(&sb, "%v", fields[k])
+	}
+	return sb.String()
+}
+
+// colorizeJSON applies lightweight ANSI syntax highlighting to canonical
+// json.MarshalIndent output without altering any underlying JSON text.
+func colorizeJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/4)
+
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		switch {
+		case c == '"':
+			j := i + 1
+			for j < n {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '"' {
+					break
+				}
+				j++
+			}
+			if j >= n {
+				b.WriteString(s[i:])
+				return b.String()
+			}
+			tok := s[i : j+1]
+			// Distinguish object keys from string values by checking for a following colon.
+			k := j + 1
+			for k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
+				k++
+			}
+			if k < n && s[k] == ':' {
+				b.WriteString(jsonKeyStyle.Render(tok))
+			} else {
+				b.WriteString(jsonStringStyle.Render(tok))
+			}
+			i = j + 1
+
+		case c == '-' || (c >= '0' && c <= '9'):
+			j := i + 1
+			for j < n && (s[j] >= '0' && s[j] <= '9' || s[j] == '.' || s[j] == 'e' || s[j] == 'E' || s[j] == '+' || s[j] == '-') {
+				j++
+			}
+			b.WriteString(jsonNumberStyle.Render(s[i:j]))
+			i = j
+
+		case strings.HasPrefix(s[i:], "true"):
+			b.WriteString(jsonBoolStyle.Render("true"))
+			i += 4
+
+		case strings.HasPrefix(s[i:], "false"):
+			b.WriteString(jsonBoolStyle.Render("false"))
+			i += 5
+
+		case strings.HasPrefix(s[i:], "null"):
+			b.WriteString(jsonNullStyle.Render("null"))
+			i += 4
+
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+
+	return b.String()
+}
+
+func wrapInspectorLines(content string, width int) string {
+	if width <= 0 {
+		return content
+	}
+	lines := strings.Split(content, "\n")
+	wrapStyle := lipgloss.NewStyle().Width(width)
+	for i, line := range lines {
+		if lipgloss.Width(line) > width {
+			lines[i] = wrapStyle.Render(line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatTimestamp(e domain.LogEntry) string {
@@ -159,20 +484,20 @@ func levelStyle(l domain.Level) lipgloss.Style {
 	}
 }
 
-func formatMessage(l domain.Level, msg string) string {
+func messageStyle(l domain.Level) lipgloss.Style {
 	switch l {
 	case domain.LevelTrace:
-		return traceMsgStyle.Render(msg)
+		return traceMsgStyle
 	case domain.LevelDebug:
-		return debugMsgStyle.Render(msg)
+		return debugMsgStyle
 	case domain.LevelWarn:
-		return warnMsgStyle.Render(msg)
+		return warnMsgStyle
 	case domain.LevelError:
-		return errorMsgStyle.Render(msg)
+		return errorMsgStyle
 	case domain.LevelFatal:
-		return fatalMsgStyle.Render(msg)
+		return fatalMsgStyle
 	default:
-		return msg
+		return defaultMsgStyle
 	}
 }
 
