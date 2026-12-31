@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -919,6 +920,223 @@ func TestAIExplainFlowConfirmPreviewSwitchAsyncCacheAndCancel(t *testing.T) {
 	m2, _ = updateModel(t, m2, staleMsg)
 	if m2.inspectorOpen {
 		t.Fatal("stale aiResultMsg after Esc cancellation must be ignored")
+	}
+}
+
+func TestExactLevelToggleAndBadge(t *testing.T) {
+	ring := store.NewRingBuffer(20)
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "i", Raw: "INFO i"})
+	ring.Add(domain.LogEntry{Level: domain.LevelWarn, Message: "w", Raw: "WARN w"})
+	ring.Add(domain.LogEntry{Level: domain.LevelError, Message: "e", Raw: "ERROR e"})
+	ring.Add(domain.LogEntry{Level: domain.LevelFatal, Message: "f", Raw: "FATAL f"})
+
+	m := NewModel(ring, domain.Filter{}, "app.log")
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 20})
+
+	// Select WARN (4): threshold mode WARN+ matches WARN, ERROR, FATAL (3 entries).
+	m, _ = updateModel(t, m, keyMsg("4"))
+	if m.filter.ExactLevel || m.matchedCount != 3 || !strings.Contains(ansi.Strip(m.renderStatusBar()), "WARN+") {
+		t.Fatalf("threshold WARN+: exact=%v matched=%d bar=%q", m.filter.ExactLevel, m.matchedCount, ansi.Strip(m.renderStatusBar()))
+	}
+
+	// Press '=' -> exact mode =WARN matches only WARN (1 entry).
+	m, _ = updateModel(t, m, keyMsg("="))
+	if !m.filter.ExactLevel || m.matchedCount != 1 || !strings.Contains(ansi.Strip(m.renderStatusBar()), "=WARN") {
+		t.Fatalf("exact =WARN: exact=%v matched=%d bar=%q", m.filter.ExactLevel, m.matchedCount, ansi.Strip(m.renderStatusBar()))
+	}
+
+	// LevelUnknown still displays ALL even when ExactLevel is true.
+	m, _ = updateModel(t, m, keyMsg("0"))
+	if m.matchedCount != 4 || !strings.Contains(ansi.Strip(m.renderStatusBar()), "ALL") {
+		t.Fatalf("ALL with exact=true: matched=%d bar=%q", m.matchedCount, ansi.Strip(m.renderStatusBar()))
+	}
+
+	// Press '=' again toggles back to threshold mode.
+	m, _ = updateModel(t, m, keyMsg("="))
+	if m.filter.ExactLevel {
+		t.Fatal("second '=' should disable ExactLevel")
+	}
+}
+
+func TestHelpOverlayToggleAndHeightBound(t *testing.T) {
+	ring := store.NewRingBuffer(10)
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "boot", Raw: "INFO boot"})
+
+	m := NewModel(ring, domain.Filter{}, "stdin")
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 28})
+
+	if !strings.Contains(ansi.Strip(m.renderStatusBar()), "? help") {
+		t.Fatalf("expected '? help' hint in wide status bar: %q", ansi.Strip(m.renderStatusBar()))
+	}
+
+	m, _ = updateModel(t, m, keyMsg("?"))
+	if !m.helpOpen {
+		t.Fatal("'?' should open help overlay")
+	}
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"zlog Keybindings", "Navigation", "Filtering", "Inspector & AI", "General"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("help overlay missing %q:\n%s", want, view)
+		}
+	}
+
+	// Verify height bound across normal and tiny terminal dimensions.
+	for _, sz := range [][2]int{{100, 28}, {40, 12}, {20, 5}, {20, 2}, {20, 1}} {
+		m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		lines := strings.Split(m.View(), "\n")
+		if len(lines) > sz[1] {
+			t.Errorf("help overlay %dx%d rendered %d lines > %d", sz[0], sz[1], len(lines), sz[1])
+		}
+	}
+
+	// Esc, ?, and Enter all close the help overlay.
+	for _, closeKey := range []string{"esc", "?", "enter"} {
+		m.helpOpen = true
+		m, _ = updateModel(t, m, keyMsg(closeKey))
+		if m.helpOpen {
+			t.Errorf("key %q should close help overlay", closeKey)
+		}
+	}
+}
+
+func TestErrorJumpNextPrev(t *testing.T) {
+	ring := store.NewRingBuffer(20)
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "ok-1", Raw: "INFO ok-1"})   // idx 0, Seq 1
+	ring.Add(domain.LogEntry{Level: domain.LevelError, Message: "err-1", Raw: "ERROR e1"}) // idx 1, Seq 2
+	ring.Add(domain.LogEntry{Level: domain.LevelWarn, Message: "warn-1", Raw: "WARN w1"})  // idx 2, Seq 3
+	ring.Add(domain.LogEntry{Level: domain.LevelFatal, Message: "fat-1", Raw: "FATAL f1"}) // idx 3, Seq 4
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "ok-2", Raw: "INFO ok-2"})  // idx 4, Seq 5
+
+	m := NewModel(ring, domain.Filter{}, "app.log")
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 80, Height: 12})
+
+	// Start at index 0 via 'g'.
+	m, _ = updateModel(t, m, keyMsg("g"))
+	if m.selectedIdx != 0 {
+		t.Fatalf("idx = %d, want 0", m.selectedIdx)
+	}
+
+	// ']' jumps to ERROR at idx 1, then FATAL at idx 3, then wraps back to idx 1.
+	m, _ = updateModel(t, m, keyMsg("]"))
+	if m.selectedIdx != 1 || m.selectedSeq != 2 || m.autoScroll {
+		t.Fatalf("first ']': idx=%d seq=%d autoScroll=%v, want 1/2/false", m.selectedIdx, m.selectedSeq, m.autoScroll)
+	}
+	m, _ = updateModel(t, m, keyMsg("]"))
+	if m.selectedIdx != 3 || m.selectedSeq != 4 {
+		t.Fatalf("second ']': idx=%d seq=%d, want 3/4", m.selectedIdx, m.selectedSeq)
+	}
+	m, _ = updateModel(t, m, keyMsg("]"))
+	if m.selectedIdx != 1 || m.selectedSeq != 2 {
+		t.Fatalf("wrapped ']': idx=%d seq=%d, want 1/2", m.selectedIdx, m.selectedSeq)
+	}
+
+	// '[' jumps backward to FATAL at idx 3, then back to ERROR at idx 1.
+	m, _ = updateModel(t, m, keyMsg("["))
+	if m.selectedIdx != 3 || m.selectedSeq != 4 {
+		t.Fatalf("first '[': idx=%d seq=%d, want 3/4", m.selectedIdx, m.selectedSeq)
+	}
+	m, _ = updateModel(t, m, keyMsg("["))
+	if m.selectedIdx != 1 || m.selectedSeq != 2 {
+		t.Fatalf("second '[': idx=%d seq=%d, want 1/2", m.selectedIdx, m.selectedSeq)
+	}
+}
+
+func TestSearchHighlightWrappingParity(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(prevProfile)
+	})
+
+	ts := time.Date(2026, 12, 31, 18, 30, 0, 0, time.Local)
+	entry := domain.LogEntry{
+		Seq:       11,
+		Timestamp: ts,
+		Level:     domain.LevelError,
+		Message:   "database timeout while committing checkout order in primary shard",
+		Raw:       "ERROR database timeout while committing checkout order in primary shard",
+		Fields: map[string]any{
+			"service": "checkout-timeout-worker",
+			"shard":   "primary-01",
+		},
+	}
+
+	re := regexp.MustCompile(`timeout`)
+	for _, width := range []int{70, 100} {
+		uns := FormatEntryRowHighlighted(entry, width, false, true, re)
+		sel := FormatEntryRowHighlighted(entry, width, true, true, re)
+
+		if len(sel) != len(uns) {
+			t.Fatalf("width=%d: highlighted selected lines=%d != unselected=%d", width, len(sel), len(uns))
+		}
+		joinedUns := strings.Join(uns, "\n")
+		joinedSel := strings.Join(sel, "\n")
+		if !strings.Contains(joinedUns, "48;5;214") || !strings.Contains(joinedSel, "48;5;214") {
+			t.Fatalf("width=%d: expected amber match highlight SGR (48;5;214) in output", width)
+		}
+		for i := range sel {
+			if lipgloss.Width(uns[i]) > width || lipgloss.Width(sel[i]) > width {
+				t.Errorf("width=%d: line %d exceeds width", width, i)
+			}
+			if ansi.Strip(uns[i])[2:] != ansi.Strip(sel[i])[2:] {
+				t.Errorf("width=%d: highlighted wrap mismatch on line %d:\n  uns: %q\n  sel: %q", width, i, ansi.Strip(uns[i]), ansi.Strip(sel[i]))
+			}
+		}
+	}
+}
+
+func TestAIConfirmKeysWorkWhilePreviewFocused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"SUMMARY:\nDone.\nROOT CAUSE:\nX\nNEXT STEPS:\nY\nCONFIDENCE:\nHigh"}}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := ai.DefaultConfig()
+	cfg.AI.Providers = []ai.ProviderConfig{
+		{Name: "local-a", BaseURL: srv.URL + "/v1", Model: "m-a"},
+		{Name: "cloud-b", BaseURL: "https://api.groq.com/openai/v1", APIKey: "k", Model: "m-b"},
+	}
+	router := ai.NewRouter(cfg)
+
+	ring := store.NewRingBuffer(10)
+	ring.Add(domain.LogEntry{Level: domain.LevelError, Message: "boom", Raw: "ERROR boom"})
+
+	m := NewModel(ring, domain.Filter{}, "app.log", WithAIRouter(router))
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 24})
+
+	// Open AI confirm, toggle preview, and Tab focus into the preview viewport.
+	m, _ = updateModel(t, m, keyMsg("e"))
+	m, _ = updateModel(t, m, keyMsg("v"))
+	m, _ = updateModel(t, m, keyMsg("tab"))
+	if !m.inspectorFocus || !m.aiPreviewing {
+		t.Fatalf("expected focused preview: focus=%v preview=%v", m.inspectorFocus, m.aiPreviewing)
+	}
+
+	// 'p' switches provider directly while preview viewport is focused.
+	m, _ = updateModel(t, m, keyMsg("p"))
+	if m.activeProviderIdx != 1 {
+		t.Fatalf("'p' while focused should switch provider to 1, got %d", m.activeProviderIdx)
+	}
+	m, _ = updateModel(t, m, keyMsg("p"))
+
+	// 'v' toggles preview directly while focused.
+	m, _ = updateModel(t, m, keyMsg("v"))
+	if m.aiPreviewing {
+		t.Fatal("'v' while focused should toggle preview off")
+	}
+	m, _ = updateModel(t, m, keyMsg("v"))
+
+	// 'y' sends directly while focused without needing to Tab back first.
+	m, cmd := updateModel(t, m, keyMsg("y"))
+	if m.inspectorMode != inspectorAILoading || cmd == nil {
+		t.Fatalf("'y' while focused should start AI request: mode=%v cmd=%v", m.inspectorMode, cmd)
+	}
+
+	// Esc also cancels/closes directly while focused.
+	m, _ = updateModel(t, m, keyMsg("esc"))
+	if m.inspectorOpen {
+		t.Fatal("Esc while focused should cancel and close drawer")
 	}
 }
 

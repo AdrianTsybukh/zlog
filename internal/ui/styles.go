@@ -3,10 +3,12 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"zlog/internal/ai"
 	"zlog/internal/domain"
@@ -24,6 +26,10 @@ var (
 	separatorStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
 	fieldsStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	continuationBadgeStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	searchMatchStyle       = lipgloss.NewStyle().
+				Background(lipgloss.Color("214")).
+				Foreground(lipgloss.Color("16")).
+				Bold(true)
 
 	traceLevelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	debugLevelStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
@@ -124,6 +130,16 @@ var (
 				Foreground(lipgloss.Color("219")).
 				Bold(true).
 				Padding(0, 1)
+	statusHelpHintStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("236")).
+				Foreground(lipgloss.Color("244")).
+				Padding(0, 1)
+
+	helpBorderStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
+	helpTitleStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
+	helpSectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true)
+	helpKeyStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true)
+	helpDescStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("249"))
 )
 
 // FormatEntryPlain formats a log entry without ANSI escapes for plain/pipe mode.
@@ -136,17 +152,54 @@ func FormatEntryPlain(e domain.LogEntry) string {
 
 // FormatEntry formats a log entry with lipgloss colors keyed to its severity level.
 func FormatEntry(e domain.LogEntry) string {
+	return formatEntryWithHighlight(e, nil)
+}
+
+func formatEntryWithHighlight(e domain.LogEntry, search *regexp.Regexp) string {
 	ts := timestampStyle.Render(formatTimestamp(e))
 	sep := separatorStyle.Render(" | ")
 	lvl := levelStyle(e.Level).Render(fmt.Sprintf("%-7s", e.Level.String()))
-	msg := messageStyle(e.Level).Render(sanitizeMessage(e.Message))
+	msg := highlightMatches(sanitizeMessage(e.Message), search, messageStyle(e.Level))
 
 	extra := formatFields(e.Fields)
 	if extra != "" {
-		extra = fieldsStyle.Render(extra)
+		extra = highlightMatches(extra, search, fieldsStyle)
 	}
 
 	return ts + sep + lvl + sep + msg + extra
+}
+
+// highlightMatches highlights regex matches within text using searchMatchStyle
+// while styling unmatched segments with baseStyle and preserving exact text.
+func highlightMatches(text string, re *regexp.Regexp, baseStyle lipgloss.Style) string {
+	if re == nil || text == "" {
+		return baseStyle.Render(text)
+	}
+	locs := re.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return baseStyle.Render(text)
+	}
+
+	var b strings.Builder
+	b.Grow(len(text) + len(locs)*24)
+	last := 0
+	for _, loc := range locs {
+		if loc[0] == loc[1] || loc[0] < last {
+			continue
+		}
+		if loc[0] > last {
+			b.WriteString(baseStyle.Render(text[last:loc[0]]))
+		}
+		b.WriteString(searchMatchStyle.Render(text[loc[0]:loc[1]]))
+		last = loc[1]
+	}
+	if last == 0 {
+		return baseStyle.Render(text)
+	}
+	if last < len(text) {
+		b.WriteString(baseStyle.Render(text[last:]))
+	}
+	return b.String()
 }
 
 // FormatEntryWrapped formats a log entry and wraps it to width columns so long
@@ -161,15 +214,21 @@ func FormatEntryWrapped(e domain.LogEntry, width int) string {
 
 // FormatEntryRow renders a single log entry into wrapped visual lines for the
 // virtualized log list.
+func FormatEntryRow(e domain.LogEntry, width int, selected bool, listFocused bool) []string {
+	return FormatEntryRowHighlighted(e, width, selected, listFocused, nil)
+}
+
+// FormatEntryRowHighlighted renders a single log entry into wrapped visual lines
+// with optional regex search highlighting.
 //
-// Wrapping is always performed on the background-free FormatEntry output first:
+// Wrapping is always performed on the shared pre-selection output first:
 // cellbuf.Wrap disables word breaking on spaces when an active background SGR
 // style is present (hasBlankStyle requires style.Bg == nil), which would cause
-// selected rows to break on date hyphens instead of spaces and change line
-// counts. Applying the selected background per physical line afterward guarantees
-// identical line breaks and heights whether a row is selected or not.
-func FormatEntryRow(e domain.LogEntry, width int, selected bool, listFocused bool) []string {
-	line := FormatEntry(e)
+// selected rows to break differently from unselected rows. Applying the selected
+// background per physical line afterward guarantees identical line breaks and
+// heights whether a row is selected or not.
+func FormatEntryRowHighlighted(e domain.LogEntry, width int, selected bool, listFocused bool, search *regexp.Regexp) []string {
+	line := formatEntryWithHighlight(e, search)
 	if badge := formatContinuationBadge(e.Stacktrace); badge != "" {
 		// Append the badge before wrapping so selected and unselected rows
 		// always share identical line breaks and physical heights.
@@ -565,11 +624,110 @@ func messageStyle(l domain.Level) lipgloss.Style {
 }
 
 func levelFilterLabel(l domain.Level) string {
+	return levelFilterLabelWithMode(l, false)
+}
+
+func levelFilterLabelWithMode(l domain.Level, exact bool) string {
 	if l == domain.LevelUnknown {
 		return "ALL"
 	}
+	if exact {
+		return "=" + l.String()
+	}
 	// Append "+" to convey minimum-threshold (>=) semantics rather than exact-level matching.
 	return l.String() + "+"
+}
+
+// FormatHelpOverlay renders a centered, bordered keybinding help modal strictly
+// bounded to width x height so it never overflows small terminals.
+func FormatHelpOverlay(width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+
+	rawContent := []string{
+		helpTitleStyle.Render("zlog Keybindings"),
+		"",
+		helpSectionStyle.Render("Navigation"),
+		"  " + helpKeyStyle.Render("j / k, ↑ / ↓") + "   " + helpDescStyle.Render("Move cursor"),
+		"  " + helpKeyStyle.Render("PgUp / PgDn") + "    " + helpDescStyle.Render("Page up / down"),
+		"  " + helpKeyStyle.Render("g / G") + "          " + helpDescStyle.Render("Top / bottom (LIVE)"),
+		"  " + helpKeyStyle.Render("] / [") + "          " + helpDescStyle.Render("Next / prev error (ERROR/FATAL)"),
+		"",
+		helpSectionStyle.Render("Filtering"),
+		"  " + helpKeyStyle.Render("0-6, l") + "         " + helpDescStyle.Render("Set or cycle log level"),
+		"  " + helpKeyStyle.Render("=") + "              " + helpDescStyle.Render("Toggle exact (=LVL) vs threshold (LVL+)"),
+		"  " + helpKeyStyle.Render("/") + "              " + helpDescStyle.Render("Regex search (Enter apply, Esc cancel)"),
+		"",
+		helpSectionStyle.Render("Inspector & AI"),
+		"  " + helpKeyStyle.Render("Enter / Tab") + "    " + helpDescStyle.Render("Toggle inspector / switch pane focus"),
+		"  " + helpKeyStyle.Render("e") + "              " + helpDescStyle.Render("AI explain selected entry"),
+		"  " + helpKeyStyle.Render("v / p / R") + "      " + helpDescStyle.Render("Preview redacted / switch provider / refresh AI"),
+		"  " + helpKeyStyle.Render("Esc") + "            " + helpDescStyle.Render("Close inspector or cancel AI request"),
+		"",
+		helpSectionStyle.Render("General"),
+		"  " + helpKeyStyle.Render("? / q / Ctrl+C") + " " + helpDescStyle.Render("Toggle help / quit"),
+		"",
+		inspectorMutedStyle.Render("Press ?, Esc, or Enter to close"),
+	}
+
+	// Size the modal box to fit comfortably inside the available terminal area.
+	maxBoxWidth := 68
+	if width-2 < maxBoxWidth {
+		maxBoxWidth = width - 2
+	}
+	if maxBoxWidth < 1 {
+		maxBoxWidth = width
+	}
+	innerWidth := maxBoxWidth - 4 // "│ " + content + " │"
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+
+	maxInnerLines := height - 2 // top and bottom borders
+	if maxInnerLines < 0 {
+		maxInnerLines = 0
+	}
+
+	// Tiny terminal fallback when a bordered box cannot fit.
+	if width < 6 || height < 3 {
+		out := make([]string, height)
+		for i := 0; i < height && i < len(rawContent); i++ {
+			out[i] = ansi.Truncate(rawContent[i], width, "")
+		}
+		return strings.Join(out, "\n")
+	}
+
+	if len(rawContent) > maxInnerLines {
+		rawContent = rawContent[:maxInnerLines]
+	}
+
+	boxWidth := innerWidth + 4
+	top := helpBorderStyle.Render("╭" + strings.Repeat("─", boxWidth-2) + "╮")
+	bottom := helpBorderStyle.Render("╰" + strings.Repeat("─", boxWidth-2) + "╯")
+	leftB := helpBorderStyle.Render("│") + " "
+	rightB := " " + helpBorderStyle.Render("│")
+
+	boxLines := make([]string, 0, len(rawContent)+2)
+	boxLines = append(boxLines, top)
+	for _, l := range rawContent {
+		clipped := ansi.Truncate(l, innerWidth, "")
+		if pad := innerWidth - lipgloss.Width(clipped); pad > 0 {
+			clipped += strings.Repeat(" ", pad)
+		}
+		boxLines = append(boxLines, leftB+clipped+rightB)
+	}
+	boxLines = append(boxLines, bottom)
+
+	placed := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, strings.Join(boxLines, "\n"))
+	placedLines := strings.Split(placed, "\n")
+	if len(placedLines) > height {
+		placedLines = placedLines[:height]
+	}
+	for len(placedLines) < height {
+		placedLines = append(placedLines, "")
+	}
+	return strings.Join(placedLines, "\n")
 }
 
 func formatProviderBadge(local bool) string {

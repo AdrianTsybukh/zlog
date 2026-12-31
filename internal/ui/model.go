@@ -96,6 +96,7 @@ type Model struct {
 
 	autoScroll    bool
 	redacted      bool
+	helpOpen      bool
 	searching     bool
 	searchPattern string
 	statusErr     string
@@ -287,10 +288,26 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	if m.helpOpen {
+		switch key {
+		case "q":
+			m.cancelAIRequest()
+			return m, tea.Quit
+		case "?", "esc", "enter":
+			m.helpOpen = false
+			return m, nil
+		}
+		return m, nil
+	}
+
 	switch key {
 	case "q":
 		m.cancelAIRequest()
 		return m, tea.Quit
+
+	case "?":
+		m.helpOpen = true
+		return m, nil
 
 	case "/":
 		m.searching = true
@@ -316,6 +333,12 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "l":
 		m.filter.MinLevel = (m.filter.MinLevel + 1) % (domain.LevelFatal + 1)
+		m.filterDirty = true
+		m.refreshData()
+		return m, nil
+
+	case "=":
+		m.filter.ExactLevel = !m.filter.ExactLevel
 		m.filterDirty = true
 		m.refreshData()
 		return m, nil
@@ -462,6 +485,14 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "pgdown":
 		m.moveCursor(m.pageStep(), false)
 		return m, nil
+
+	case "]":
+		m.jumpError(1)
+		return m, nil
+
+	case "[":
+		m.jumpError(-1)
+		return m, nil
 	}
 
 	return m, nil
@@ -488,6 +519,25 @@ func (m *Model) moveCursor(delta int, pause bool) {
 	m.ensureSelectionVisible(m.listHeight())
 	m.resetAIInspectorOnCursorMove()
 	m.syncInspectorIfOpen()
+}
+
+func (m *Model) jumpError(dir int) {
+	n := len(m.filtered)
+	if n == 0 {
+		return
+	}
+	for step := 1; step <= n; step++ {
+		idx := (m.selectedIdx + (dir*step)%n + n) % n
+		if m.filtered[idx].Level >= domain.LevelError {
+			m.autoScroll = false
+			m.selectedIdx = idx
+			m.selectedSeq = m.filtered[idx].Seq
+			m.ensureSelectionVisible(m.listHeight())
+			m.resetAIInspectorOnCursorMove()
+			m.syncInspectorIfOpen()
+			return
+		}
+	}
 }
 
 func (m *Model) resetAIInspectorOnCursorMove() {
@@ -830,7 +880,7 @@ func (m *Model) resizeInspectorVP() {
 func (m Model) entryLines(idx int, width int) []string {
 	selected := idx == m.selectedIdx
 	listFocused := !m.inspectorOpen || !m.inspectorFocus
-	return FormatEntryRow(m.filtered[idx], width, selected, listFocused)
+	return FormatEntryRowHighlighted(m.filtered[idx], width, selected, listFocused, m.filter.Search)
 }
 
 // ensureSelectionVisible adjusts topIdx in O(listHeight) time so selectedIdx is
@@ -956,8 +1006,16 @@ func (m *Model) syncInspectorContent() {
 }
 
 func (m Model) View() string {
-	listHeight, inspectorHeight := m.paneHeights()
 	statusBar := m.renderStatusBar()
+	bodyHeight := m.effectiveHeight() - 1
+	if bodyHeight <= 0 {
+		return statusBar
+	}
+	if m.helpOpen {
+		return FormatHelpOverlay(m.effectiveWidth(), bodyHeight) + "\n" + statusBar
+	}
+
+	listHeight, inspectorHeight := m.paneHeights()
 	if listHeight <= 0 {
 		return statusBar
 	}
@@ -1144,7 +1202,7 @@ func (m Model) renderStatusBar() string {
 		maxSourceLen = 8
 	}
 	sourceSeg := statusSourceStyle.Render(truncateMiddle(sourceText, maxSourceLen))
-	levelSeg := statusLevelStyle.Render(levelFilterLabel(m.filter.MinLevel))
+	levelSeg := statusLevelStyle.Render(levelFilterLabelWithMode(m.filter.MinLevel, m.filter.ExactLevel))
 
 	statsSeg := statusStatsStyle.Render(fmt.Sprintf("%d/%d/%d", m.matchedCount, m.ring.Count(), m.ring.Capacity()))
 	var modeSeg string
@@ -1159,6 +1217,13 @@ func (m Model) renderStatusBar() string {
 		left += statusRedactedStyle.Render("REDACTED")
 	}
 	right := statsSeg + modeSeg
+	if !m.searching {
+		helpSeg := statusHelpHintStyle.Render("? help")
+		// Show subtle "? help" hint only when terminal width leaves breathing room.
+		if width-lipgloss.Width(left)-lipgloss.Width(right)-lipgloss.Width(helpSeg) >= 6 {
+			right = helpSeg + right
+		}
+	}
 
 	avail := width - lipgloss.Width(left) - lipgloss.Width(right)
 	var mid string
