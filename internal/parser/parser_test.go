@@ -1,6 +1,9 @@
 package parser
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -490,6 +493,132 @@ func TestRedactThenParse(t *testing.T) {
 	// Verify entry 4 (Syslog) kept strict LevelUnknown and deterministic [IP_2].
 	if entries[4].Level != domain.LevelUnknown || entries[4].Timestamp.IsZero() {
 		t.Errorf("Syslog entry = %+v", entries[4])
+	}
+}
+
+func TestParseJournaldJSON(t *testing.T) {
+	t.Run("all syslog priorities string and numeric", func(t *testing.T) {
+		tests := []struct {
+			prioExpr string
+			want     domain.Level
+		}{
+			{`"0"`, domain.LevelFatal},
+			{`"1"`, domain.LevelFatal},
+			{`"2"`, domain.LevelFatal},
+			{`"3"`, domain.LevelError},
+			{`"4"`, domain.LevelWarn},
+			{`"5"`, domain.LevelInfo},
+			{`"6"`, domain.LevelInfo},
+			{`"7"`, domain.LevelDebug},
+			{`3`, domain.LevelError},
+			{`7`, domain.LevelDebug},
+		}
+
+		for _, tc := range tests {
+			eng := NewEngine()
+			raw := fmt.Sprintf(`{"__REALTIME_TIMESTAMP":"1735660000123456","PRIORITY":%s,"MESSAGE":"hello"}`, tc.prioExpr)
+			got := eng.Parse(raw)
+			if got.Level != tc.want {
+				t.Errorf("PRIORITY=%s: Level = %v, want %v", tc.prioExpr, got.Level, tc.want)
+			}
+			wantTS := time.UnixMicro(1735660000123456)
+			if !got.Timestamp.Equal(wantTS) {
+				t.Errorf("PRIORITY=%s: Timestamp = %v, want %v", tc.prioExpr, got.Timestamp, wantTS)
+			}
+		}
+	})
+
+	t.Run("numeric timestamp, unit fallback order, pid, and noise exclusion", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			raw      string
+			wantUnit string
+			wantPID  string
+		}{
+			{
+				name:     "_SYSTEMD_UNIT takes priority over SYSLOG_IDENTIFIER and _COMM",
+				raw:      `{"__CURSOR":"s=abc","__REALTIME_TIMESTAMP":1735660000123456,"_BOOT_ID":"deadbeef","_CAP_EFFECTIVE":"1ffff","_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"nginx","_COMM":"nginx-bin","_PID":"1942","PRIORITY":"6","MESSAGE":"ready"}`,
+				wantUnit: "nginx.service",
+				wantPID:  "1942",
+			},
+			{
+				name:     "SYSLOG_IDENTIFIER fallback when _SYSTEMD_UNIT absent",
+				raw:      `{"__REALTIME_TIMESTAMP":"1735660000123456","SYSLOG_IDENTIFIER":"sudo","_COMM":"su","_PID":404,"PRIORITY":"5","MESSAGE":"session opened"}`,
+				wantUnit: "sudo",
+				wantPID:  "404",
+			},
+			{
+				name:     "_COMM fallback when both _SYSTEMD_UNIT and SYSLOG_IDENTIFIER absent",
+				raw:      `{"__REALTIME_TIMESTAMP":"1735660000123456","_COMM":"kernel","PRIORITY":"4","MESSAGE":"oom"}`,
+				wantUnit: "kernel",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				eng := NewEngine()
+				got := eng.Parse(tc.raw)
+				if got.Fields["unit"] != tc.wantUnit {
+					t.Errorf("Fields[unit] = %#v, want %q", got.Fields["unit"], tc.wantUnit)
+				}
+				if tc.wantPID != "" && got.Fields["pid"] != tc.wantPID {
+					t.Errorf("Fields[pid] = %#v, want %q", got.Fields["pid"], tc.wantPID)
+				}
+				for _, noisy := range []string{"__CURSOR", "_BOOT_ID", "_CAP_EFFECTIVE", "__REALTIME_TIMESTAMP", "_SYSTEMD_UNIT"} {
+					if _, exists := got.Fields[noisy]; exists {
+						t.Errorf("noisy journald field %q leaked into entry.Fields: %v", noisy, got.Fields)
+					}
+				}
+				if got.Raw != tc.raw {
+					t.Errorf("Raw must be preserved intact for inspector")
+				}
+			})
+		}
+	})
+
+	t.Run("byte-array MESSAGE conversion", func(t *testing.T) {
+		eng := NewEngine()
+		raw := `{"__REALTIME_TIMESTAMP":"1735660000123456","PRIORITY":"6","_SYSTEMD_UNIT":"app.service","MESSAGE":[104,101,108,108,111]}`
+		got := eng.Parse(raw)
+		if got.Message != "hello" {
+			t.Fatalf("byte-array Message = %q, want %q", got.Message, "hello")
+		}
+		if got.Level != domain.LevelInfo || got.Fields["unit"] != "app.service" {
+			t.Fatalf("unexpected entry: %+v", got)
+		}
+	})
+}
+
+func TestRedactThenParseJournal(t *testing.T) {
+	redactor := redact.New()
+	eng := NewEngine()
+
+	raw := `{"__CURSOR":"s=7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d;i=1a2b;b=f1e2d3c4b5a69788796a5b4c3d2e1f00;m=123456789;t=62a9b1c2d3e4f;x=abcdef1234567890","__REALTIME_TIMESTAMP":"1735660000123456","_BOOT_ID":"f1e2d3c4b5a69788796a5b4c3d2e1f00","_MACHINE_ID":"0123456789abcdef0123456789abcdef","_PID":"1942","_SYSTEMD_UNIT":"sshd.service","PRIORITY":"3","MESSAGE":"Failed password for alice@example.com from 192.168.1.50 password=hunter2"}`
+
+	masked := redactor.Redact(raw)
+	if !json.Valid([]byte(masked)) {
+		t.Fatalf("redacted journald JSON is no longer valid JSON:\n%s", masked)
+	}
+	for _, secret := range []string{"alice@example.com", "192.168.1.50", "hunter2"} {
+		if strings.Contains(masked, secret) {
+			t.Fatalf("redacted journald line leaked %q:\n%s", secret, masked)
+		}
+	}
+
+	got := eng.Parse(masked)
+	if got.Level != domain.LevelError {
+		t.Errorf("Level = %v, want ERROR", got.Level)
+	}
+	if !got.Timestamp.Equal(time.UnixMicro(1735660000123456)) {
+		t.Errorf("Timestamp = %v, want %v", got.Timestamp, time.UnixMicro(1735660000123456))
+	}
+	if got.Fields["unit"] != "sshd.service" || got.Fields["pid"] != "1942" || len(got.Fields) != 2 {
+		t.Errorf("Fields = %#v, want unit=sshd.service and pid=1942 only", got.Fields)
+	}
+	for _, ph := range []string{"[EMAIL_1]", "[IP_1]", "[SECRET_1]"} {
+		if !strings.Contains(got.Message, ph) {
+			t.Errorf("parsed Message missing %q: %q", ph, got.Message)
+		}
 	}
 }
 

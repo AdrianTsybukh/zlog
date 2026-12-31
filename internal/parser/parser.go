@@ -171,6 +171,10 @@ func (e *Engine) parseJSON(trimmed, raw string) (domain.LogEntry, bool) {
 		return domain.LogEntry{}, false
 	}
 
+	if isJournaldEntry(fields) {
+		return parseJournaldJSON(fields, raw), true
+	}
+
 	entry := domain.LogEntry{
 		Level:  domain.LevelUnknown,
 		Raw:    raw,
@@ -207,6 +211,140 @@ func (e *Engine) parseJSON(trimmed, raw string) (domain.LogEntry, bool) {
 	}
 
 	return entry, true
+}
+
+func isJournaldEntry(fields map[string]any) bool {
+	if _, ok := fields["__REALTIME_TIMESTAMP"]; ok {
+		return true
+	}
+	if _, hasMsg := fields["MESSAGE"]; !hasMsg {
+		return false
+	}
+	if _, ok := fields["PRIORITY"]; ok {
+		return true
+	}
+	if _, ok := fields["_SYSTEMD_UNIT"]; ok {
+		return true
+	}
+	return false
+}
+
+// parseJournaldJSON normalizes `journalctl -o json` objects into a clean
+// domain.LogEntry without leaking ~35 internal systemd metadata fields into
+// TUI list rows, while preserving the full raw JSON in entry.Raw for inspection.
+func parseJournaldJSON(fields map[string]any, raw string) domain.LogEntry {
+	entry := domain.LogEntry{
+		Level: domain.LevelUnknown,
+		Raw:   raw,
+	}
+
+	if ts, ok := parseJournaldTimestamp(fields["__REALTIME_TIMESTAMP"]); ok {
+		entry.Timestamp = ts
+	}
+
+	if lvl, ok := parseJournaldPriority(fields["PRIORITY"]); ok {
+		entry.Level = lvl
+	}
+
+	if msg, ok := parseJournaldMessage(fields["MESSAGE"]); ok && msg != "" {
+		entry.Message = msg
+	} else {
+		entry.Message = raw
+	}
+
+	cleanFields := make(map[string]any, 2)
+	for _, key := range []string{"_SYSTEMD_UNIT", "SYSLOG_IDENTIFIER", "_COMM"} {
+		if s, ok := fields[key].(string); ok && strings.TrimSpace(s) != "" {
+			cleanFields["unit"] = s
+			break
+		}
+	}
+	if pid, ok := formatJournaldScalar(fields["_PID"]); ok && pid != "" {
+		cleanFields["pid"] = pid
+	}
+	if len(cleanFields) > 0 {
+		entry.Fields = cleanFields
+	}
+
+	return entry
+}
+
+func parseJournaldTimestamp(val any) (time.Time, bool) {
+	switch v := val.(type) {
+	case string:
+		us, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return time.UnixMicro(us), true
+	case float64:
+		return time.UnixMicro(int64(v)), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func parseJournaldPriority(val any) (domain.Level, bool) {
+	var prio int
+	switch v := val.(type) {
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return domain.LevelUnknown, false
+		}
+		prio = n
+	case float64:
+		prio = int(v)
+	default:
+		return domain.LevelUnknown, false
+	}
+
+	switch prio {
+	case 0, 1, 2:
+		return domain.LevelFatal, true
+	case 3:
+		return domain.LevelError, true
+	case 4:
+		return domain.LevelWarn, true
+	case 5, 6:
+		return domain.LevelInfo, true
+	case 7:
+		return domain.LevelDebug, true
+	default:
+		return domain.LevelUnknown, false
+	}
+}
+
+// parseJournaldMessage handles both standard JSON strings and byte arrays
+// (which journalctl -o json emits for non-UTF-8 or control-character payloads).
+func parseJournaldMessage(val any) (string, bool) {
+	switch v := val.(type) {
+	case string:
+		return v, true
+	case []any:
+		buf := make([]byte, 0, len(v))
+		for _, elem := range v {
+			num, ok := elem.(float64)
+			if !ok || num < 0 || num > 255 {
+				return "", false
+			}
+			buf = append(buf, byte(num))
+		}
+		return string(buf), true
+	default:
+		return "", false
+	}
+}
+
+func formatJournaldScalar(val any) (string, bool) {
+	switch v := val.(type) {
+	case string:
+		return strings.TrimSpace(v), true
+	case float64:
+		return strconv.FormatInt(int64(v), 10), true
+	default:
+		return "", false
+	}
 }
 
 type logfmtPair struct {
