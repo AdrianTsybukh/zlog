@@ -143,11 +143,66 @@ func TestRootCommandRedactPlainCLI(t *testing.T) {
 
 func TestRootCommandFlags(t *testing.T) {
 	cmd := NewRootCmd()
-	for _, flag := range []string{"file", "level", "search", "watch", "plain", "redact", "config", "ai-provider", "ai-lang"} {
+	for _, flag := range []string{"file", "level", "search", "watch", "plain", "redact", "journal", "unit", "lines", "config", "ai-provider", "ai-lang"} {
 		if cmd.Flags().Lookup(flag) == nil {
 			t.Errorf("expected flag --%s to be registered", flag)
 		}
 	}
+}
+
+func TestJournalCLIValidationAndSourceSelection(t *testing.T) {
+	t.Run("-j combined with -f returns error", func(t *testing.T) {
+		root := NewRootCmd()
+		root.SetArgs([]string{"-j", "-f", "/var/log/syslog", "-p"})
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), "cannot be combined with --file") {
+			t.Fatalf("Execute() error = %v, want --journal/--unit cannot be combined with --file", err)
+		}
+	})
+
+	t.Run("-u combined with -f returns error", func(t *testing.T) {
+		root := NewRootCmd()
+		root.SetArgs([]string{"-u", "sshd", "-f", "/var/log/syslog", "-p"})
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), "cannot be combined with --file") {
+			t.Fatalf("Execute() error = %v, want --journal/--unit cannot be combined with --file", err)
+		}
+	})
+
+	t.Run("-n -1 returns error", func(t *testing.T) {
+		root := NewRootCmd()
+		root.SetArgs([]string{"-j", "-n", "-1", "-p"})
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), "--lines must be >= 0") {
+			t.Fatalf("Execute() error = %v, want --lines must be >= 0", err)
+		}
+	})
+
+	t.Run("-u implies journal mode with concise label", func(t *testing.T) {
+		src, label, readsStdin, err := buildSource(&cliOptions{units: []string{"sshd", "nginx"}, lines: 500})
+		if err != nil {
+			t.Fatalf("buildSource() error = %v", err)
+		}
+		if _, ok := src.(*source.JournalSource); !ok {
+			t.Fatalf("src type = %T, want *source.JournalSource", src)
+		}
+		if label != "journald:sshd,nginx" || readsStdin {
+			t.Fatalf("got (label=%q, readsStdin=%v), want (journald:sshd,nginx, false)", label, readsStdin)
+		}
+	})
+
+	t.Run("-j without units uses journald label", func(t *testing.T) {
+		src, label, readsStdin, err := buildSource(&cliOptions{journal: true, lines: 1000})
+		if err != nil {
+			t.Fatalf("buildSource() error = %v", err)
+		}
+		if _, ok := src.(*source.JournalSource); !ok {
+			t.Fatalf("src type = %T, want *source.JournalSource", src)
+		}
+		if label != "journald" || readsStdin {
+			t.Fatalf("got (label=%q, readsStdin=%v), want (journald, false)", label, readsStdin)
+		}
+	})
 }
 
 func TestBuildAIRouterOptions(t *testing.T) {

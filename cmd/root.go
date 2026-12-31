@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -39,6 +40,9 @@ type cliOptions struct {
 	watch         bool
 	plain         bool
 	redact        bool
+	journal       bool
+	units         []string
+	lines         int
 	configPath    string
 	aiProvider    string
 	aiLang        string
@@ -61,9 +65,12 @@ func NewRootCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.filePath, "file", "f", "", "path to log file (reads from stdin when empty)")
 	cmd.Flags().StringVarP(&opts.level, "level", "l", "", "minimum log level (trace, debug, info, warn, error, fatal, all)")
 	cmd.Flags().StringVarP(&opts.search, "search", "s", "", "regex pattern to filter log lines")
-	cmd.Flags().BoolVarP(&opts.watch, "watch", "w", false, "follow file for newly appended log lines")
+	cmd.Flags().BoolVarP(&opts.watch, "watch", "w", false, "follow file or journal for newly appended log lines")
 	cmd.Flags().BoolVarP(&opts.plain, "plain", "p", false, "force plain stdout streaming mode even in an interactive terminal")
 	cmd.Flags().BoolVarP(&opts.redact, "redact", "r", false, "anonymize sensitive data (tokens, passwords, emails, IPs, high-entropy secrets)")
+	cmd.Flags().BoolVarP(&opts.journal, "journal", "j", false, "read logs from systemd journal via journalctl")
+	cmd.Flags().StringSliceVarP(&opts.units, "unit", "u", nil, "filter systemd journal by unit (implies --journal; repeatable)")
+	cmd.Flags().IntVarP(&opts.lines, "lines", "n", 1000, "number of recent journal entries to fetch (0 for all)")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to JSON config file (defaults to ~/.config/zlog/config.json)")
 	cmd.Flags().StringVar(&opts.aiProvider, "ai-provider", "", "initial AI provider name override")
 	cmd.Flags().StringVar(&opts.aiLang, "ai-lang", "en", "AI explanation language (e.g. en, uk)")
@@ -77,22 +84,44 @@ func Execute() {
 	}
 }
 
+func buildSource(opts *cliOptions) (src source.Source, label string, readsStdin bool, err error) {
+	journalMode := opts.journal || len(opts.units) > 0
+	if journalMode && opts.filePath != "" {
+		return nil, "", false, errors.New("--journal/--unit cannot be combined with --file")
+	}
+	if opts.lines < 0 {
+		return nil, "", false, errors.New("--lines must be >= 0")
+	}
+
+	if journalMode {
+		var cleanUnits []string
+		for _, u := range opts.units {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				cleanUnits = append(cleanUnits, trimmed)
+			}
+		}
+		label = "journald"
+		if len(cleanUnits) > 0 {
+			label = "journald:" + strings.Join(cleanUnits, ",")
+		}
+		return source.NewJournalSource(cleanUnits, opts.watch, opts.lines), label, false, nil
+	}
+
+	if opts.filePath != "" {
+		return source.NewFileSource(opts.filePath, opts.watch), opts.filePath, false, nil
+	}
+	return source.NewReaderSource(os.Stdin), "stdin", true, nil
+}
+
 func run(opts *cliOptions) error {
 	filter, err := buildFilter(opts.level, opts.search)
 	if err != nil {
 		return err
 	}
 
-	var (
-		src         source.Source
-		sourceLabel string
-	)
-	if opts.filePath != "" {
-		src = source.NewFileSource(opts.filePath, opts.watch)
-		sourceLabel = opts.filePath
-	} else {
-		src = source.NewReaderSource(os.Stdin)
-		sourceLabel = "stdin"
+	src, sourceLabel, readsStdin, err := buildSource(opts)
+	if err != nil {
+		return err
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -111,7 +140,7 @@ func run(opts *cliOptions) error {
 	}
 
 	var tty *os.File
-	if opts.filePath == "" {
+	if readsStdin {
 		// When logs arrive over piped stdin, Bubbletea must read keyboard input from
 		// /dev/tty instead of competing with ReaderSource for os.Stdin.
 		tty, err = os.Open("/dev/tty")
