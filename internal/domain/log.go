@@ -77,13 +77,20 @@ type LogEntry struct {
 }
 
 type Filter struct {
-	MinLevel Level
-	Search   *regexp.Regexp
+	MinLevel   Level
+	ExactLevel bool
+	Search     *regexp.Regexp
 }
 
 func (f Filter) Matches(entry LogEntry) bool {
-	if f.MinLevel > LevelUnknown && entry.Level < f.MinLevel {
-		return false
+	if f.MinLevel > LevelUnknown {
+		if f.ExactLevel {
+			if entry.Level != f.MinLevel {
+				return false
+			}
+		} else if entry.Level < f.MinLevel {
+			return false
+		}
 	}
 
 	if f.Search != nil {

@@ -87,3 +87,24 @@ func TestFilterMatchesStacktrace(t *testing.T) {
 		t.Fatal("expected non-matching regex to be rejected")
 	}
 }
+
+func TestFilterExactLevel(t *testing.T) {
+	warnEntry := LogEntry{Level: LevelWarn, Raw: "WARN slow query"}
+	errEntry := LogEntry{Level: LevelError, Raw: "ERROR db down"}
+	infoEntry := LogEntry{Level: LevelInfo, Raw: "INFO ok"}
+
+	threshold := Filter{MinLevel: LevelWarn, ExactLevel: false}
+	if !threshold.Matches(warnEntry) || !threshold.Matches(errEntry) || threshold.Matches(infoEntry) {
+		t.Fatal("threshold filter WARN+ should match WARN and ERROR, reject INFO")
+	}
+
+	exact := Filter{MinLevel: LevelWarn, ExactLevel: true}
+	if !exact.Matches(warnEntry) || exact.Matches(errEntry) || exact.Matches(infoEntry) {
+		t.Fatal("exact filter =WARN should match only WARN, rejecting ERROR and INFO")
+	}
+
+	allExact := Filter{MinLevel: LevelUnknown, ExactLevel: true}
+	if !allExact.Matches(warnEntry) || !allExact.Matches(errEntry) || !allExact.Matches(infoEntry) {
+		t.Fatal("MinLevel=LevelUnknown should match all levels even when ExactLevel=true")
+	}
+}
