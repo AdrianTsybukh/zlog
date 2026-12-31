@@ -1,0 +1,39 @@
+{
+  "ai": {
+    "lang": "en",
+    "timeout_sec": 30,
+    "context_before": 15,
+    "context_after": 3,
+    "max_payload_bytes": 8192,
+    "max_line_chars": 1200,
+    "providers": [
+      {
+        "name": "ollama-local",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5-coder:7b",
+        "local": true
+      },
+      {
+        "name": "gemini-free",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "api_key_env": "GEMINI_API_KEY",
+        "model": "gemini-3.5-flash-lite",
+        "local": false
+      },
+      {
+        "name": "groq-free",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "GROQ_API_KEY",
+        "model": "llama-3.3-70b-versatile",
+        "local": false
+      },
+      {
+        "name": "openrouter-free",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "local": false
+      }
+    ]
+  }
+}
