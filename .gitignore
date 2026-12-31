@@ -18,3 +18,8 @@ go.work
 
 skills/
 AGENTS.md
+
+/zlog
+*.log
+.env
+config.json

@@ -16,7 +16,7 @@ Requires **Go 1.27+** (see `go.mod`).
 
 ```bash
 # Build from source
-git clone <repo-url>
+git clone https://github.com/AdrianTsybukh/zlog.git
 cd zlog
 go build -o zlog .
 
@@ -152,8 +152,8 @@ go test -bench=. -benchmem ./internal/parser ./internal/store ./internal/redact
 | `BenchmarkParse/JSON` | 2,208 ns/op | 640 B/op | 17 allocs/op | Stdlib `encoding/json` |
 | `BenchmarkParse/PlainPostgreSQL` | 2,371 ns/op | 506 B/op | 14 allocs/op | Timestamp + `UTC [PID]` + level |
 | `BenchmarkParse/CLF` | 2,481 ns/op | 716 B/op | 10 allocs/op | Nginx/Apache Combined format |
-| `BenchmarkRedact/CleanLine` | 3,010 ns/op | 0 B/op | 0 allocs/op | Fast-path O(n) pre-checks (vs. 116,489 ns/op pre-optimization) |
-| `BenchmarkRedact/SensitiveLine` | 104,930 ns/op | 3,773 B/op | 32 allocs/op | IP + email + JWT + token + URL cred + password |
+| `BenchmarkRedact/CleanLine` | 3,010 ns/op | 0 B/op | 0 allocs/op | Zero-alloc fast-path on clean lines (~35x faster than `SensitiveLine`) |
+| `BenchmarkRedact/SensitiveLine` | 104,930 ns/op | 3,773 B/op | 32 allocs/op | IP + email + JWT + token + URL cred + password (vs. 116,489 ns/op before fast-path) |
 
 ### End-to-End 200,000-Line (23 MB) Comparative Benchmark
 
@@ -163,8 +163,8 @@ go test -bench=. -benchmem ./internal/parser ./internal/store ./internal/redact
 | `zlog -p --redact` | 1.66 s | 15.9 MB | 8-layer anonymization + parse + filter (O(1) RAM) |
 | `lnav -n` | 0.83 s | 51.7 MB | Interactive log navigator (headless mode) |
 | `jq` | 0.43 s | 4.1 MB | JSON-only processor |
-| `grep` / `rg` | baseline | baseline | Raw text search (no structured parsing/redaction) |
-
+| `grep -E` | < 0.01 s | 2.5 MB | Raw text search baseline (no structured parsing/redaction) |
+| `rg` | < 0.01 s | 28.6 MB | Multi-threaded raw text search baseline |
 ## Architecture & Testing
 
 Data flows strictly left-to-right:
