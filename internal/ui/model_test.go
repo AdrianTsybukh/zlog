@@ -1,9 +1,14 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	"zlog/internal/ai"
 	"zlog/internal/domain"
 	"zlog/internal/store"
 )
@@ -733,6 +739,186 @@ func TestRedactedStatusBarBadge(t *testing.T) {
 	}
 	if strings.Contains(bar, "\n") {
 		t.Fatalf("status bar with REDACTED badge must stay single-line: %q", bar)
+	}
+}
+
+func TestAIExplainFlowConfirmPreviewSwitchAsyncCacheAndCancel(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":"SUMMARY:\nDatabase deadlock on attempt #%d.\nROOT CAUSE:\nConcurrent lock acquisition.\nNEXT STEPS:\nRetry with backoff.\nCONFIDENCE:\nHigh"}}]}`, n)
+	}))
+	defer srv.Close()
+
+	cfg := ai.DefaultConfig()
+	cfg.AI.Providers = []ai.ProviderConfig{
+		{Name: "ollama-local", BaseURL: srv.URL + "/v1", Model: "qwen2.5-coder:7b"},
+		{Name: "groq-free", BaseURL: "https://api.groq.com/openai/v1", APIKey: "k-test", Model: "llama-3.3-70b-versatile"},
+	}
+	router := ai.NewRouter(cfg)
+
+	ring := store.NewRingBuffer(20)
+	ts := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	ring.Add(domain.LogEntry{Timestamp: ts, Level: domain.LevelInfo, Message: "begin tx for 10.0.0.5", Raw: "INFO begin tx for 10.0.0.5"})
+	ring.Add(domain.LogEntry{Timestamp: ts.Add(time.Second), Level: domain.LevelError, Message: "deadlock password=hunter2 from 10.0.0.5", Raw: "ERROR deadlock password=hunter2 from 10.0.0.5"})
+
+	m := NewModel(ring, domain.Filter{}, "app.log", WithAIRouter(router))
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 24})
+
+	// 1. Press 'e' on Seq 2 -> opens inspectorAIConfirm with provider badge and redaction summary.
+	m, _ = updateModel(t, m, keyMsg("e"))
+	if !m.inspectorOpen || m.inspectorMode != inspectorAIConfirm {
+		t.Fatalf("after 'e': open=%v mode=%v, want true/inspectorAIConfirm", m.inspectorOpen, m.inspectorMode)
+	}
+	confirmView := ansi.Strip(m.View())
+	for _, want := range []string{"ollama-local", "LOCAL", "Masked:", "IP", "SECRET"} {
+		if !strings.Contains(confirmView, want) {
+			t.Fatalf("confirm view missing %q:\n%s", want, confirmView)
+		}
+	}
+
+	// 2. Press 'v' -> previews exact redacted prompt (no raw secrets leaked).
+	m, _ = updateModel(t, m, keyMsg("v"))
+	if !m.aiPreviewing {
+		t.Fatal("'v' should enable redacted prompt preview")
+	}
+	previewBody := ansi.Strip(m.inspectorVP.View())
+	if strings.Contains(previewBody, "hunter2") || strings.Contains(previewBody, "10.0.0.5") {
+		t.Fatalf("preview leaked raw secrets:\n%s", previewBody)
+	}
+	if !strings.Contains(previewBody, "Redacted Prompt Preview") {
+		t.Fatalf("expected Redacted Prompt Preview header:\n%s", previewBody)
+	}
+
+	// 3. Press 'p' -> cycles provider to groq-free (CLOUD), then 'p' back to ollama-local (LOCAL).
+	m, _ = updateModel(t, m, keyMsg("p"))
+	if m.activeProviderIdx != 1 || !strings.Contains(ansi.Strip(m.View()), "CLOUD") {
+		t.Fatalf("first 'p' should switch to groq-free CLOUD, idx=%d view:\n%s", m.activeProviderIdx, ansi.Strip(m.View()))
+	}
+	m, _ = updateModel(t, m, keyMsg("p"))
+	if m.activeProviderIdx != 0 {
+		t.Fatalf("second 'p' should wrap back to idx 0, got %d", m.activeProviderIdx)
+	}
+
+	// 4. Press 'y' -> transitions to inspectorAILoading and returns async tea.Cmd.
+	m, cmd := updateModel(t, m, keyMsg("y"))
+	if m.inspectorMode != inspectorAILoading || cmd == nil {
+		t.Fatalf("after 'y': mode=%v cmd=%v, want inspectorAILoading and non-nil cmd", m.inspectorMode, cmd)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "Querying ollama-local") {
+		t.Fatalf("loading view missing querying message:\n%s", ansi.Strip(m.View()))
+	}
+
+	// Execute async command and feed aiResultMsg back into Update.
+	msg := cmd()
+	m, _ = updateModel(t, m, msg)
+	if m.inspectorMode != inspectorAIResult || m.aiErr != "" {
+		t.Fatalf("after aiResultMsg: mode=%v err=%q", m.inspectorMode, m.aiErr)
+	}
+	resultView := ansi.Strip(m.View())
+	for _, want := range []string{"SUMMARY:", "ROOT CAUSE:", "NEXT STEPS:", "CONFIDENCE:", "attempt #1"} {
+		if !strings.Contains(resultView, want) {
+			t.Fatalf("AI result view missing %q:\n%s", want, resultView)
+		}
+	}
+
+	// Height invariant holds in AI result mode as well.
+	if lines := len(strings.Split(m.View(), "\n")); lines > 24 {
+		t.Fatalf("AI result view rendered %d lines, exceeds terminal height 24", lines)
+	}
+
+	// 5. Moving log cursor ('k') while list focused resets AI result back to standard entry inspector.
+	m, _ = updateModel(t, m, keyMsg("k"))
+	if m.inspectorMode != inspectorEntry || m.selectedSeq != 1 {
+		t.Fatalf("cursor move should reset AI inspector to entry mode: mode=%v seq=%d", m.inspectorMode, m.selectedSeq)
+	}
+
+	// 6. Move back to Seq 2 and press 'e' -> immediate cache hit (no extra HTTP call).
+	m, _ = updateModel(t, m, keyMsg("j"))
+	m, _ = updateModel(t, m, keyMsg("e"))
+	if m.inspectorMode != inspectorAIResult || !m.aiResult.FromCache || hits.Load() != 1 {
+		t.Fatalf("cached re-open failed: mode=%v fromCache=%v hits=%d", m.inspectorMode, m.aiResult.FromCache, hits.Load())
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "cached") {
+		t.Fatalf("expected cached indicator in view:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 7. Shift+R ('R') bypasses cache and re-runs explanation.
+	m, rerunCmd := updateModel(t, m, keyMsg("R"))
+	if m.inspectorMode != inspectorAILoading || rerunCmd == nil {
+		t.Fatalf("'R' should trigger fresh AI request: mode=%v cmd=%v", m.inspectorMode, rerunCmd)
+	}
+	m, _ = updateModel(t, m, rerunCmd())
+	if hits.Load() != 2 || !strings.Contains(ansi.Strip(m.View()), "attempt #2") {
+		t.Fatalf("expected fresh re-run attempt #2, hits=%d view:\n%s", hits.Load(), ansi.Strip(m.View()))
+	}
+
+	// 8. Esc cancels an in-flight slow request and ignores any stale completion message.
+	reqStarted := make(chan struct{}, 1)
+	reqCancelled := make(chan struct{}, 1)
+	stopServer := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain r.Body so net/http starts background reading to detect client disconnect.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case reqCancelled <- struct{}{}:
+			default:
+			}
+		case <-stopServer:
+		}
+	}))
+	defer func() {
+		close(stopServer)
+		slowSrv.Close()
+	}()
+
+	slowCfg := ai.DefaultConfig()
+	slowCfg.AI.Providers = []ai.ProviderConfig{
+		{Name: "slow-local", BaseURL: slowSrv.URL + "/v1", Model: "slow-model"},
+	}
+	m2 := NewModel(ring, domain.Filter{}, "app.log", WithAIRouter(ai.NewRouter(slowCfg)))
+	m2, _ = updateModel(t, m2, tea.WindowSizeMsg{Width: 100, Height: 24})
+	m2, _ = updateModel(t, m2, keyMsg("e"))
+	m2, slowCmd := updateModel(t, m2, keyMsg("y"))
+
+	doneCh := make(chan tea.Msg, 1)
+	go func() {
+		doneCh <- slowCmd()
+	}()
+
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow AI request to start")
+	}
+
+	// Press Esc to cancel in-flight request and close drawer.
+	m2, _ = updateModel(t, m2, keyMsg("esc"))
+	if m2.inspectorOpen {
+		t.Fatal("Esc during loading should close inspector")
+	}
+
+	select {
+	case <-reqCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Esc did not cancel in-flight HTTP request context")
+	}
+
+	// Delivering the stale aiResultMsg from the cancelled request must be ignored.
+	staleMsg := <-doneCh
+	if resMsg, ok := staleMsg.(aiResultMsg); !ok || !errors.Is(resMsg.err, context.Canceled) {
+		t.Fatalf("cancelled cmd returned %#v, want aiResultMsg with context.Canceled", staleMsg)
+	}
+	m2, _ = updateModel(t, m2, staleMsg)
+	if m2.inspectorOpen {
+		t.Fatal("stale aiResultMsg after Esc cancellation must be ignored")
 	}
 }
 

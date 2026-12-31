@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"zlog/internal/ai"
 	"zlog/internal/domain"
 	"zlog/internal/parser"
 	"zlog/internal/redact"
@@ -32,12 +33,16 @@ const (
 )
 
 type cliOptions struct {
-	filePath string
-	level    string
-	search   string
-	watch    bool
-	plain    bool
-	redact   bool
+	filePath      string
+	level         string
+	search        string
+	watch         bool
+	plain         bool
+	redact        bool
+	configPath    string
+	aiProvider    string
+	aiLang        string
+	aiLangChanged bool
 }
 
 func NewRootCmd() *cobra.Command {
@@ -48,6 +53,7 @@ func NewRootCmd() *cobra.Command {
 		Short:        "Local CLI/TUI log analyzer and filter",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.aiLangChanged = cmd.Flags().Changed("ai-lang")
 			return run(opts)
 		},
 	}
@@ -58,6 +64,9 @@ func NewRootCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&opts.watch, "watch", "w", false, "follow file for newly appended log lines")
 	cmd.Flags().BoolVarP(&opts.plain, "plain", "p", false, "force plain stdout streaming mode even in an interactive terminal")
 	cmd.Flags().BoolVarP(&opts.redact, "redact", "r", false, "anonymize sensitive data (tokens, passwords, emails, IPs, high-entropy secrets)")
+	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to JSON config file (defaults to ~/.config/zlog/config.json)")
+	cmd.Flags().StringVar(&opts.aiProvider, "ai-provider", "", "initial AI provider name override")
+	cmd.Flags().StringVar(&opts.aiLang, "ai-lang", "en", "AI explanation language (e.g. en, uk)")
 
 	return cmd
 }
@@ -113,7 +122,7 @@ func run(opts *cliOptions) error {
 		defer tty.Close()
 	}
 
-	return runTUI(sigCtx, src, filter, sourceLabel, tty, redactor)
+	return runTUI(sigCtx, src, filter, sourceLabel, tty, redactor, opts)
 }
 
 func buildFilter(levelStr, searchStr string) (domain.Filter, error) {
@@ -169,12 +178,40 @@ func runPlain(ctx context.Context, src source.Source, filter domain.Filter, out 
 	return nil
 }
 
-func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, sourceLabel string, tty *os.File, redactor *redact.Redactor) error {
+func buildAIRouter(opts *cliOptions) (*ai.Router, error) {
+	cfg, err := ai.LoadConfig(opts.configPath)
+	if err != nil {
+		// Fail loudly only when --config was explicitly passed; otherwise fall back
+		// to env/default config so the interactive TUI stays usable.
+		if opts.configPath != "" {
+			return nil, err
+		}
+		cfg = ai.DefaultConfig()
+	}
+	if opts.aiLangChanged && opts.aiLang != "" {
+		cfg.AI.Lang = opts.aiLang
+	}
+	return ai.NewRouter(cfg), nil
+}
+
+func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, sourceLabel string, tty *os.File, redactor *redact.Redactor, opts *cliOptions) error {
+	aiRouter, err := buildAIRouter(opts)
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
 	ring := store.NewRingBuffer(defaultRingCapacity)
-	model := ui.NewModel(ring, filter, sourceLabel, ui.WithRedacted(redactor != nil))
+	modelOpts := []ui.ModelOption{
+		ui.WithRedacted(redactor != nil),
+		ui.WithAIRouter(aiRouter),
+	}
+	if opts.aiProvider != "" {
+		modelOpts = append(modelOpts, ui.WithAIProvider(opts.aiProvider))
+	}
+	model := ui.NewModel(ring, filter, sourceLabel, modelOpts...)
 
 	programOpts := []tea.ProgramOption{
 		tea.WithAltScreen(),
@@ -206,7 +243,7 @@ func runTUI(parentCtx context.Context, src source.Source, filter domain.Filter, 
 		}
 	}()
 
-	_, err := program.Run()
+	_, err = program.Run()
 	cancel()
 	if err != nil && !errors.Is(err, tea.ErrProgramKilled) {
 		return err

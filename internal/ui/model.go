@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"zlog/internal/ai"
 	"zlog/internal/domain"
 	"zlog/internal/store"
 )
@@ -27,6 +29,22 @@ const tickInterval = 100 * time.Millisecond
 const inspectorHeightPercent = 45
 
 type tickMsg time.Time
+
+type inspectorMode int
+
+const (
+	inspectorEntry inspectorMode = iota
+	inspectorAIConfirm
+	inspectorAILoading
+	inspectorAIResult
+)
+
+type aiResultMsg struct {
+	reqID     uint64
+	targetSeq uint64
+	result    ai.ExplainResult
+	err       error
+}
 
 // StreamErrMsg surfaces fatal or stream-level errors from the background
 // ingestion goroutine into the status bar without disrupting terminal layout.
@@ -50,10 +68,25 @@ type Model struct {
 	// Split-pane inspector state.
 	inspectorOpen    bool
 	inspectorFocus   bool
+	inspectorMode    inspectorMode
 	inspectorVP      viewport.Model
 	inspectorSeq     uint64
 	inspectorWidth   int
 	inspectorVersion uint64
+
+	// Async AI explanation state.
+	aiRouter          *ai.Router
+	activeProviderIdx int
+	aiTargetSeq       uint64
+	aiPrepared        ai.PreparedPrompt
+	aiPreviewing      bool
+	aiRetryPending    bool
+	aiReqID           uint64
+	aiCancel          context.CancelFunc
+	aiResult          ai.ExplainResult
+	aiErr             string
+	aiLoadingProvider string
+	aiLoadingModel    string
 
 	searchInput textinput.Model
 
@@ -80,6 +113,25 @@ type ModelOption func(*Model)
 func WithRedacted(enabled bool) ModelOption {
 	return func(m *Model) {
 		m.redacted = enabled
+	}
+}
+
+// WithAIRouter attaches an AI explanation router to the TUI model.
+func WithAIRouter(router *ai.Router) ModelOption {
+	return func(m *Model) {
+		m.aiRouter = router
+	}
+}
+
+// WithAIProvider selects the initial AI provider by name when present in the router.
+func WithAIProvider(name string) ModelOption {
+	return func(m *Model) {
+		if m.aiRouter == nil || strings.TrimSpace(name) == "" {
+			return
+		}
+		if idx := m.aiRouter.ProviderIndexByName(name); idx >= 0 {
+			m.activeProviderIdx = idx
+		}
 	}
 }
 
@@ -156,6 +208,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case aiResultMsg:
+		// Ignore stale responses from cancelled or superseded AI requests.
+		if msg.reqID != m.aiReqID {
+			return m, nil
+		}
+		m.aiCancel = nil
+		m.inspectorOpen = true
+		m.inspectorMode = inspectorAIResult
+		m.aiTargetSeq = msg.targetSeq
+		m.aiPreviewing = false
+		m.aiRetryPending = false
+		if msg.err != nil {
+			m.aiErr = msg.err.Error()
+			m.aiResult = ai.ExplainResult{}
+		} else {
+			m.aiErr = ""
+			m.aiResult = msg.result
+		}
+		m.resizeInspectorVP()
+		m.renderAIInspectorBody(true)
+		return m, nil
+
 	case tea.KeyMsg:
 		return m.handleKeyMsg(msg)
 	}
@@ -168,6 +242,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Ctrl+C always exits cleanly regardless of search or inspector focus.
 	if key == "ctrl+c" {
+		m.cancelAIRequest()
 		return m, tea.Quit
 	}
 
@@ -214,6 +289,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "q":
+		m.cancelAIRequest()
 		return m, tea.Quit
 
 	case "/":
@@ -223,19 +299,8 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.searchInput.CursorEnd()
 		return m, m.searchInput.Focus()
 
-	case "enter":
-		if m.inspectorOpen {
-			m.closeInspector()
-		} else if len(m.filtered) > 0 {
-			m.openInspector()
-		}
-		return m, nil
-
-	case "esc":
-		if m.inspectorOpen {
-			m.closeInspector()
-		}
-		return m, nil
+	case "e":
+		return m.handleExplainKey()
 
 	case "tab":
 		if m.inspectorOpen {
@@ -253,6 +318,90 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.filter.MinLevel = (m.filter.MinLevel + 1) % (domain.LevelFatal + 1)
 		m.filterDirty = true
 		m.refreshData()
+		return m, nil
+	}
+
+	// Handle AI inspector mode-specific controls before generic inspector/list keys.
+	if m.inspectorOpen {
+		switch m.inspectorMode {
+		case inspectorAIConfirm:
+			switch key {
+			case "v":
+				m.aiPreviewing = !m.aiPreviewing
+				m.renderAIInspectorBody(true)
+				return m, nil
+			case "p":
+				m.cycleAIProvider()
+				m.renderAIInspectorBody(false)
+				return m, nil
+			case "y", "enter":
+				return m.startAIRequest(false)
+			case "esc":
+				m.closeInspector()
+				return m, nil
+			case "pgup", "pgdown":
+				if m.aiPreviewing {
+					var cmd tea.Cmd
+					m.inspectorVP, cmd = m.inspectorVP.Update(msg)
+					return m, cmd
+				}
+			}
+
+		case inspectorAILoading:
+			if key == "esc" {
+				m.cancelAIRequest()
+				m.closeInspector()
+				return m, nil
+			}
+			if key == "enter" {
+				return m, nil
+			}
+
+		case inspectorAIResult:
+			switch key {
+			case "R", "shift+r":
+				return m.startAIRequest(true)
+			case "p":
+				m.cycleAIProvider()
+				m.aiRetryPending = true
+				m.renderAIInspectorBody(false)
+				return m, nil
+			case "y":
+				if m.aiErr != "" || m.aiRetryPending {
+					return m.startAIRequest(true)
+				}
+				return m, nil
+			case "enter":
+				if m.aiErr != "" || m.aiRetryPending {
+					return m.startAIRequest(true)
+				}
+				// Switch back to standard JSON/Entry inspector for the current cursor row.
+				m.inspectorMode = inspectorEntry
+				m.aiPreviewing = false
+				m.aiRetryPending = false
+				m.inspectorSeq = 0
+				m.syncInspectorContent()
+				return m, nil
+			case "esc":
+				m.closeInspector()
+				return m, nil
+			}
+		}
+	}
+
+	switch key {
+	case "enter":
+		if m.inspectorOpen {
+			m.closeInspector()
+		} else if len(m.filtered) > 0 {
+			m.openInspector()
+		}
+		return m, nil
+
+	case "esc":
+		if m.inspectorOpen {
+			m.closeInspector()
+		}
 		return m, nil
 	}
 
@@ -282,6 +431,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectedIdx = 0
 			m.selectedSeq = m.filtered[0].Seq
 			m.topIdx = 0
+			m.resetAIInspectorOnCursorMove()
 			m.syncInspectorIfOpen()
 		}
 		return m, nil
@@ -292,6 +442,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectedIdx = len(m.filtered) - 1
 			m.selectedSeq = m.filtered[m.selectedIdx].Seq
 			m.ensureSelectionVisible(m.listHeight())
+			m.resetAIInspectorOnCursorMove()
 			m.syncInspectorIfOpen()
 		}
 		return m, nil
@@ -335,7 +486,182 @@ func (m *Model) moveCursor(delta int, pause bool) {
 	m.selectedIdx = next
 	m.selectedSeq = m.filtered[m.selectedIdx].Seq
 	m.ensureSelectionVisible(m.listHeight())
+	m.resetAIInspectorOnCursorMove()
 	m.syncInspectorIfOpen()
+}
+
+func (m *Model) resetAIInspectorOnCursorMove() {
+	if !m.inspectorOpen {
+		return
+	}
+	if m.inspectorMode == inspectorAIConfirm || m.inspectorMode == inspectorAIResult {
+		m.inspectorMode = inspectorEntry
+		m.aiPreviewing = false
+		m.aiRetryPending = false
+		m.inspectorSeq = 0
+	}
+}
+
+func (m Model) handleExplainKey() (tea.Model, tea.Cmd) {
+	if len(m.filtered) == 0 || m.selectedIdx < 0 || m.selectedIdx >= len(m.filtered) {
+		return m, nil
+	}
+	if m.aiRouter == nil || len(m.aiRouter.Providers()) == 0 {
+		m.statusErr = "AI explainer not configured"
+		return m, nil
+	}
+
+	target := m.filtered[m.selectedIdx]
+	m.statusErr = ""
+	m.aiTargetSeq = target.Seq
+	m.aiPreviewing = false
+	m.aiRetryPending = false
+	m.aiErr = ""
+
+	if cached, ok := m.aiRouter.Cached(target.Seq); ok {
+		m.aiResult = cached
+		m.inspectorOpen = true
+		m.inspectorFocus = false
+		m.inspectorMode = inspectorAIResult
+		m.resizeInspectorVP()
+		m.ensureSelectionVisible(m.listHeight())
+		m.renderAIInspectorBody(true)
+		return m, nil
+	}
+
+	m.aiPrepared = m.buildAIPrompt(target)
+	m.inspectorOpen = true
+	m.inspectorFocus = false
+	m.inspectorMode = inspectorAIConfirm
+	m.resizeInspectorVP()
+	m.ensureSelectionVisible(m.listHeight())
+	m.renderAIInspectorBody(true)
+	return m, nil
+}
+
+func (m Model) buildAIPrompt(fallback domain.LogEntry) ai.PreparedPrompt {
+	cfg := m.aiRouter.Config()
+	entries, targetIdx := m.ring.ContextAround(fallback.Seq, cfg.AI.ContextBefore, cfg.AI.ContextAfter)
+	if targetIdx < 0 || len(entries) == 0 {
+		entries = []domain.LogEntry{fallback}
+		targetIdx = 0
+	}
+	return ai.BuildRequestContext(entries, targetIdx, cfg)
+}
+
+func (m *Model) cycleAIProvider() {
+	if m.aiRouter == nil {
+		return
+	}
+	providers := m.aiRouter.Providers()
+	if len(providers) == 0 {
+		return
+	}
+	m.activeProviderIdx = (m.activeProviderIdx + 1) % len(providers)
+}
+
+func (m Model) currentAIProvider() ai.ProviderConfig {
+	if m.aiRouter == nil {
+		return ai.ProviderConfig{}
+	}
+	providers := m.aiRouter.Providers()
+	if len(providers) == 0 {
+		return ai.ProviderConfig{}
+	}
+	idx := m.activeProviderIdx
+	if idx < 0 || idx >= len(providers) {
+		idx = 0
+	}
+	return providers[idx]
+}
+
+func (m *Model) cancelAIRequest() {
+	if m.aiCancel != nil {
+		m.aiCancel()
+		m.aiCancel = nil
+	}
+	// Advance reqID so any racing completion message from the cancelled goroutine is ignored.
+	m.aiReqID++
+}
+
+func (m Model) startAIRequest(bypassCache bool) (tea.Model, tea.Cmd) {
+	if m.aiRouter == nil || len(m.aiRouter.Providers()) == 0 {
+		m.statusErr = "AI explainer not configured"
+		return m, nil
+	}
+
+	targetSeq := m.aiTargetSeq
+	if targetSeq == 0 && len(m.filtered) > 0 && m.selectedIdx < len(m.filtered) {
+		targetSeq = m.filtered[m.selectedIdx].Seq
+		m.aiTargetSeq = targetSeq
+	}
+
+	if bypassCache && targetSeq != 0 {
+		m.aiRouter.InvalidateCache(targetSeq)
+	}
+
+	// Rebuild prepared prompt if opening directly from cache or after a re-run.
+	if m.aiPrepared.TargetSeq != targetSeq || m.aiPrepared.RedactedText == "" {
+		var fallback domain.LogEntry
+		if len(m.filtered) > 0 && m.selectedIdx < len(m.filtered) {
+			fallback = m.filtered[m.selectedIdx]
+		}
+		if targetSeq != 0 {
+			fallback.Seq = targetSeq
+		}
+		m.aiPrepared = m.buildAIPrompt(fallback)
+	}
+
+	m.cancelAIRequest()
+	reqID := m.aiReqID
+	ctx, cancel := context.WithCancel(context.Background())
+	m.aiCancel = cancel
+
+	provider := m.currentAIProvider()
+	providerIdx := m.activeProviderIdx
+	router := m.aiRouter
+	prepared := m.aiPrepared
+
+	m.inspectorOpen = true
+	m.inspectorMode = inspectorAILoading
+	m.aiPreviewing = false
+	m.aiRetryPending = false
+	m.aiErr = ""
+	m.aiLoadingProvider = provider.Name
+	m.aiLoadingModel = provider.Model
+	m.resizeInspectorVP()
+	m.ensureSelectionVisible(m.listHeight())
+	m.renderAIInspectorBody(true)
+
+	cmd := func() tea.Msg {
+		defer cancel()
+		res, err := router.Explain(ctx, providerIdx, prepared)
+		return aiResultMsg{
+			reqID:     reqID,
+			targetSeq: targetSeq,
+			result:    res,
+			err:       err,
+		}
+	}
+	return m, cmd
+}
+
+func (m *Model) renderAIInspectorBody(gotoTop bool) {
+	innerWidth := m.inspectorInnerWidth()
+	var content string
+	switch m.inspectorMode {
+	case inspectorAIConfirm:
+		content = FormatAIConfirmBody(m.currentAIProvider(), m.aiPrepared, m.aiPreviewing, innerWidth)
+	case inspectorAILoading:
+		content = FormatAILoadingBody(m.aiLoadingProvider, m.aiLoadingModel, innerWidth)
+	case inspectorAIResult:
+		content = FormatAIResultBody(m.aiResult, m.aiErr, m.currentAIProvider(), m.aiRetryPending, innerWidth)
+	}
+	m.inspectorVP.SetContent(content)
+	if gotoTop {
+		m.inspectorVP.GotoTop()
+	}
+	m.inspectorWidth = innerWidth
 }
 
 func (m Model) pageStep() int {
@@ -350,6 +676,9 @@ func (m *Model) openInspector() {
 	m.inspectorOpen = true
 	// Keep focus on the log list on open so j/k updates the inspector live.
 	m.inspectorFocus = false
+	m.inspectorMode = inspectorEntry
+	m.aiPreviewing = false
+	m.aiRetryPending = false
 	m.resizeInspectorVP()
 	m.ensureSelectionVisible(m.listHeight())
 	// Reset inspectorSeq so opening always loads content and scrolls to top.
@@ -360,6 +689,9 @@ func (m *Model) openInspector() {
 func (m *Model) closeInspector() {
 	m.inspectorOpen = false
 	m.inspectorFocus = false
+	m.inspectorMode = inspectorEntry
+	m.aiPreviewing = false
+	m.aiRetryPending = false
 	m.ensureSelectionVisible(m.listHeight())
 }
 
@@ -589,6 +921,13 @@ func (m *Model) syncInspectorIfOpen() {
 
 func (m *Model) syncInspectorContent() {
 	innerWidth := m.inspectorInnerWidth()
+	if m.inspectorMode != inspectorEntry {
+		if innerWidth != m.inspectorWidth {
+			m.renderAIInspectorBody(false)
+		}
+		return
+	}
+
 	if len(m.filtered) == 0 || m.selectedIdx < 0 || m.selectedIdx >= len(m.filtered) {
 		m.inspectorVP.SetContent(inspectorMutedStyle.Render("No log entry selected"))
 		m.inspectorVP.GotoTop()
@@ -716,28 +1055,56 @@ func (m Model) renderInspector(inspectorHeight int) string {
 
 func (m Model) renderInspectorHeader(width int, borderStyle lipgloss.Style) string {
 	var meta string
-	if len(m.filtered) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.filtered) {
-		entry := m.filtered[m.selectedIdx]
-		seqPart := inspectorMetaSeqStyle.Render(fmt.Sprintf("#%d", entry.Seq))
-		lvlPart := levelStyle(entry.Level).Render(entry.Level.String())
-		ts := strings.TrimSpace(formatTimestamp(entry))
-		if ts != "" {
-			meta = seqPart + " " + timestampStyle.Render(ts) + " " + lvlPart
+	var hintText string
+
+	switch m.inspectorMode {
+	case inspectorAIConfirm:
+		p := m.currentAIProvider()
+		meta = inspectorMetaSeqStyle.Render(fmt.Sprintf("AI #%d", m.aiTargetSeq)) + " " + p.Name
+		hintText = "y/Enter: send | v: preview | p: provider | Esc: cancel"
+	case inspectorAILoading:
+		meta = inspectorMetaSeqStyle.Render(fmt.Sprintf("AI #%d", m.aiTargetSeq)) + " " + m.aiLoadingProvider
+		hintText = "Esc: cancel"
+	case inspectorAIResult:
+		tag := fmt.Sprintf("AI #%d", m.aiTargetSeq)
+		if m.aiErr != "" {
+			meta = aiErrorStyle.Render(tag + " ERROR")
+			hintText = "p: provider | y/Enter: retry | Esc: close"
 		} else {
-			meta = seqPart + " " + lvlPart
+			meta = inspectorMetaSeqStyle.Render(tag) + " " + m.aiResult.ProviderName
+			if m.aiResult.FromCache {
+				meta += " " + inspectorMutedStyle.Render("(cached)")
+			}
+			if m.inspectorFocus {
+				hintText = "Tab: focus list | R: rerun | Esc: close"
+			} else {
+				hintText = "Tab: scroll | R: rerun | Enter: entry | Esc: close"
+			}
 		}
-	} else {
-		meta = inspectorMutedStyle.Render("Inspector")
+	default:
+		if len(m.filtered) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.filtered) {
+			entry := m.filtered[m.selectedIdx]
+			seqPart := inspectorMetaSeqStyle.Render(fmt.Sprintf("#%d", entry.Seq))
+			lvlPart := levelStyle(entry.Level).Render(entry.Level.String())
+			ts := strings.TrimSpace(formatTimestamp(entry))
+			if ts != "" {
+				meta = seqPart + " " + timestampStyle.Render(ts) + " " + lvlPart
+			} else {
+				meta = seqPart + " " + lvlPart
+			}
+		} else {
+			meta = inspectorMutedStyle.Render("Inspector")
+		}
+		hintText = "Tab: focus inspector | Enter/Esc: close"
+		if m.inspectorFocus {
+			hintText = "Tab: focus list | Enter/Esc: close"
+		}
 	}
 
 	if width < 6 {
 		return ansi.Truncate(meta, width, "")
 	}
 
-	hintText := "Tab: focus inspector | Enter/Esc: close"
-	if m.inspectorFocus {
-		hintText = "Tab: focus list | Enter/Esc: close"
-	}
 	hint := inspectorHintStyle.Render(hintText)
 
 	// Subtract 6 columns for "╭─ " on the left and " ─╮" on the right.

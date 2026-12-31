@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"zlog/internal/ai"
 	"zlog/internal/domain"
 )
 
@@ -58,6 +59,23 @@ var (
 	inspectorSectionStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
 	inspectorMutedStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	inspectorStacktraceStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("174"))
+
+	aiLocalBadgeStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("22")).
+				Foreground(lipgloss.Color("120")).
+				Bold(true).
+				Padding(0, 1)
+	aiCloudBadgeStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("94")).
+				Foreground(lipgloss.Color("222")).
+				Bold(true).
+				Padding(0, 1)
+	aiSummaryHeaderStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true)
+	aiRootCauseHeaderStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
+	aiNextStepsHeaderStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("114")).Bold(true)
+	aiConfidenceHeaderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("177")).Bold(true)
+	aiErrorStyle            = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
+	aiKeyHintStyle          = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Bold(true)
 
 	jsonKeyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
 	jsonStringStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
@@ -552,4 +570,173 @@ func levelFilterLabel(l domain.Level) string {
 	}
 	// Append "+" to convey minimum-threshold (>=) semantics rather than exact-level matching.
 	return l.String() + "+"
+}
+
+func formatProviderBadge(local bool) string {
+	if local {
+		return aiLocalBadgeStyle.Render("LOCAL")
+	}
+	return aiCloudBadgeStyle.Render("CLOUD")
+}
+
+// FormatAIConfirmBody renders the pre-send confirmation summary (and optional
+// full redacted prompt preview) inside the bottom inspector viewport.
+func FormatAIConfirmBody(provider ai.ProviderConfig, prepared ai.PreparedPrompt, previewing bool, width int) string {
+	masked := prepared.RedactionStats.Summary()
+	if masked == "" {
+		masked = "none"
+	}
+
+	sizeKB := float64(prepared.PayloadBytes) / 1024.0
+	truncNote := ""
+	if prepared.Truncated {
+		truncNote = " (trimmed to budget)"
+	}
+
+	providerLine := fmt.Sprintf("Provider: %s (%s) %s",
+		aiKeyHintStyle.Render(provider.Name),
+		provider.Model,
+		formatProviderBadge(provider.Local),
+	)
+	windowLine := fmt.Sprintf("Window: %d lines (%.1f KB)%s | Masked: %s",
+		prepared.LineCount, sizeKB, truncNote, masked,
+	)
+
+	previewLabel := "[v] Preview redacted"
+	if previewing {
+		previewLabel = "[v] Hide preview"
+	}
+	hintLine := fmt.Sprintf("%s Send | %s | %s Switch provider | %s Cancel",
+		aiKeyHintStyle.Render("[y/Enter]"),
+		aiKeyHintStyle.Render(previewLabel),
+		aiKeyHintStyle.Render("[p]"),
+		aiKeyHintStyle.Render("[Esc]"),
+	)
+
+	lines := []string{
+		wrapInspectorLines(providerLine, width),
+		wrapInspectorLines(windowLine, width),
+		wrapInspectorLines(hintLine, width),
+	}
+
+	if previewing {
+		lines = append(lines,
+			"",
+			inspectorSectionStyle.Render("Redacted Prompt Preview"),
+			wrapInspectorLines(prepared.RedactedText, width),
+		)
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// FormatAILoadingBody renders the non-blocking loading view while an AI request is in flight.
+func FormatAILoadingBody(providerName, model string, width int) string {
+	line := fmt.Sprintf("Querying %s (%s)... [Esc to cancel]", providerName, model)
+	return wrapInspectorLines(inspectorMutedStyle.Render(line), width)
+}
+
+// FormatAIResultBody renders either an AI error message or a styled explanation
+// with distinct colors for the 4 structured headers and routing metadata.
+func FormatAIResultBody(res ai.ExplainResult, errMsg string, activeProvider ai.ProviderConfig, retryPending bool, width int) string {
+	if errMsg != "" {
+		var sections []string
+		sections = append(sections,
+			aiErrorStyle.Render("AI Explanation Failed"),
+			wrapInspectorLines(errMsg, width),
+			"",
+			wrapInspectorLines(fmt.Sprintf("Active provider: %s (%s) %s",
+				aiKeyHintStyle.Render(activeProvider.Name),
+				activeProvider.Model,
+				formatProviderBadge(activeProvider.Local),
+			), width),
+			wrapInspectorLines(fmt.Sprintf("%s Switch provider | %s Retry | %s Close",
+				aiKeyHintStyle.Render("[p]"),
+				aiKeyHintStyle.Render("[y/Enter]"),
+				aiKeyHintStyle.Render("[Esc]"),
+			), width),
+		)
+		return strings.Join(sections, "\n")
+	}
+
+	body := styleAISections(res.Content, width)
+
+	var metaParts []string
+	metaParts = append(metaParts, fmt.Sprintf("%s (%s)", res.ProviderName, res.Model))
+	if res.IsLocal {
+		metaParts = append(metaParts, "LOCAL")
+	} else {
+		metaParts = append(metaParts, "CLOUD")
+	}
+	if res.FromCache {
+		metaParts = append(metaParts, "cached")
+	} else if res.Duration > 0 {
+		metaParts = append(metaParts, formatAIDuration(res.Duration))
+	}
+	if masked := res.RedactionStats.Summary(); masked != "" {
+		metaParts = append(metaParts, "masked: "+masked)
+	}
+
+	var footer []string
+	footer = append(footer, inspectorMutedStyle.Render(strings.Join(metaParts, " | ")))
+	if len(res.FailoverTrace) > 0 {
+		footer = append(footer, inspectorMutedStyle.Render("fallback from "+strings.Join(res.FailoverTrace, "; ")))
+	}
+	if retryPending {
+		footer = append(footer, wrapInspectorLines(fmt.Sprintf("Next provider: %s (%s) %s — press %s to re-run",
+			aiKeyHintStyle.Render(activeProvider.Name),
+			activeProvider.Model,
+			formatProviderBadge(activeProvider.Local),
+			aiKeyHintStyle.Render("[y/Enter]"),
+		), width))
+	}
+	footer = append(footer, inspectorMutedStyle.Render("[R] Re-run | [p] Switch provider | [Enter] Entry inspector | [Tab] Scroll | [Esc] Close"))
+
+	return body + "\n\n" + wrapInspectorLines(strings.Join(footer, "\n"), width)
+}
+
+func styleAISections(content string, width int) string {
+	clean := strings.ReplaceAll(content, "\r", "")
+	rawLines := strings.Split(clean, "\n")
+	styled := make([]string, len(rawLines))
+
+	headers := []struct {
+		prefix string
+		style  lipgloss.Style
+	}{
+		{"SUMMARY:", aiSummaryHeaderStyle},
+		{"ROOT CAUSE:", aiRootCauseHeaderStyle},
+		{"NEXT STEPS:", aiNextStepsHeaderStyle},
+		{"CONFIDENCE:", aiConfidenceHeaderStyle},
+	}
+
+	for i, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		matched := false
+		for _, h := range headers {
+			if strings.HasPrefix(trimmed, h.prefix) {
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, h.prefix))
+				if rest != "" {
+					styled[i] = h.style.Render(h.prefix) + " " + rest
+				} else {
+					styled[i] = h.style.Render(h.prefix)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			styled[i] = line
+		}
+	}
+
+	return wrapInspectorLines(strings.Join(styled, "\n"), width)
+}
+
+func formatAIDuration(d interface{ Milliseconds() int64 }) string {
+	ms := d.Milliseconds()
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
 }

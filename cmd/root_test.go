@@ -143,9 +143,25 @@ func TestRootCommandRedactPlainCLI(t *testing.T) {
 
 func TestRootCommandFlags(t *testing.T) {
 	cmd := NewRootCmd()
-	for _, flag := range []string{"file", "level", "search", "watch", "plain", "redact"} {
+	for _, flag := range []string{"file", "level", "search", "watch", "plain", "redact", "config", "ai-provider", "ai-lang"} {
 		if cmd.Flags().Lookup(flag) == nil {
 			t.Errorf("expected flag --%s to be registered", flag)
 		}
+	}
+}
+
+func TestBuildAIRouterOptions(t *testing.T) {
+	// Explicit missing --config must return an error.
+	if _, err := buildAIRouter(&cliOptions{configPath: "/nonexistent/zlog-config.json"}); err == nil {
+		t.Fatal("expected error for missing explicit --config")
+	}
+
+	// Default options with --ai-lang override produce a valid router with updated language.
+	router, err := buildAIRouter(&cliOptions{aiLang: "uk", aiLangChanged: true})
+	if err != nil {
+		t.Fatalf("buildAIRouter() error = %v", err)
+	}
+	if router.Config().AI.Lang != "uk" {
+		t.Fatalf("AI.Lang = %q, want uk", router.Config().AI.Lang)
 	}
 }
