@@ -175,6 +175,66 @@ func TestRingBufferContinuationMerging(t *testing.T) {
 	})
 }
 
+func TestRingBufferContextAround(t *testing.T) {
+	t.Run("empty buffer returns nil and -1", func(t *testing.T) {
+		rb := NewRingBuffer(5)
+		got, idx := rb.ContextAround(1, 2, 2)
+		if got != nil || idx != -1 {
+			t.Fatalf("ContextAround on empty = (%v, %d), want (nil, -1)", got, idx)
+		}
+	})
+
+	t.Run("start, middle, and end boundaries without wrap", func(t *testing.T) {
+		rb := NewRingBuffer(10)
+		for i := 1; i <= 6; i++ {
+			rb.Add(domain.LogEntry{Level: domain.LevelInfo, Message: fmt.Sprintf("m-%d", i), Raw: fmt.Sprintf("INFO m-%d", i)})
+		}
+
+		// Start boundary (Seq 1): 0 before, target, 2 after -> [1, 2, 3], targetIdx=0.
+		got, idx := rb.ContextAround(1, 3, 2)
+		if idx != 0 || len(got) != 3 || got[0].Seq != 1 || got[2].Seq != 3 {
+			t.Fatalf("start boundary = (len=%d, idx=%d, first=%d, last=%d)", len(got), idx, got[0].Seq, got[len(got)-1].Seq)
+		}
+
+		// Middle window (Seq 4): 2 before, target, 1 after -> [2, 3, 4, 5], targetIdx=2.
+		got, idx = rb.ContextAround(4, 2, 1)
+		if idx != 2 || len(got) != 4 || got[0].Seq != 2 || got[2].Seq != 4 || got[3].Seq != 5 {
+			t.Fatalf("middle window = (len=%d, idx=%d)", len(got), idx)
+		}
+
+		// End boundary (Seq 6): 2 before, target, 0 after -> [4, 5, 6], targetIdx=2.
+		got, idx = rb.ContextAround(6, 2, 5)
+		if idx != 2 || len(got) != 3 || got[0].Seq != 4 || got[2].Seq != 6 {
+			t.Fatalf("end boundary = (len=%d, idx=%d)", len(got), idx)
+		}
+	})
+
+	t.Run("wrap-around and evicted seq", func(t *testing.T) {
+		rb := NewRingBuffer(5)
+		for i := 1; i <= 8; i++ {
+			rb.Add(domain.LogEntry{Level: domain.LevelInfo, Message: fmt.Sprintf("m-%d", i), Raw: fmt.Sprintf("INFO m-%d", i)})
+		}
+		// Retained Seqs: [4, 5, 6, 7, 8].
+		if got, idx := rb.ContextAround(3, 2, 2); got != nil || idx != -1 {
+			t.Fatalf("evicted seq 3 = (%v, %d), want (nil, -1)", got, idx)
+		}
+		if got, idx := rb.ContextAround(99, 2, 2); got != nil || idx != -1 {
+			t.Fatalf("missing seq 99 = (%v, %d), want (nil, -1)", got, idx)
+		}
+
+		got, idx := rb.ContextAround(6, 2, 1)
+		wantSeqs := []uint64{4, 5, 6, 7}
+		if idx != 2 || len(got) != len(wantSeqs) {
+			t.Fatalf("wrapped window = (len=%d, idx=%d), want (4, 2)", len(got), idx)
+		}
+		for i, want := range wantSeqs {
+			if got[i].Seq != want {
+				t.Errorf("got[%d].Seq = %d, want %d", i, got[i].Seq, want)
+			}
+		}
+	})
+}
+
 func TestRingBufferConcurrency(t *testing.T) {
 	rb := NewRingBuffer(128)
 	const writers = 4

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"sort"
 	"strings"
 	"sync"
 
@@ -84,6 +85,53 @@ func (r *RingBuffer) Query(filter domain.Filter) []domain.LogEntry {
 		}
 	}
 	return matched
+}
+
+// ContextAround returns up to before preceding entries, the target entry matching
+// seq, and up to after following entries in raw chronological order (ignoring any
+// active UI filters so AI analysis sees preceding DEBUG/INFO/WARN breadcrumbs).
+// Returns (nil, -1) if seq is no longer present in the buffer.
+func (r *RingBuffer) ContextAround(seq uint64, before, after int) ([]domain.LogEntry, int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.count == 0 {
+		return nil, -1
+	}
+	if before < 0 {
+		before = 0
+	}
+	if after < 0 {
+		after = 0
+	}
+
+	start := 0
+	if r.count == r.capacity {
+		start = r.head
+	}
+
+	// Seq is strictly monotonic in chronological order, allowing O(log N) lookup.
+	idx := sort.Search(r.count, func(i int) bool {
+		return r.entries[(start+i)%r.capacity].Seq >= seq
+	})
+	if idx >= r.count || r.entries[(start+idx)%r.capacity].Seq != seq {
+		return nil, -1
+	}
+
+	winStart := idx - before
+	if winStart < 0 {
+		winStart = 0
+	}
+	winEnd := idx + after + 1
+	if winEnd > r.count {
+		winEnd = r.count
+	}
+
+	window := make([]domain.LogEntry, winEnd-winStart)
+	for i := range window {
+		window[i] = r.entries[(start+winStart+i)%r.capacity]
+	}
+	return window, idx - winStart
 }
 
 // Version returns the total number of Add operations performed on the buffer.
