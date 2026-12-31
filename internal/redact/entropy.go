@@ -56,18 +56,31 @@ func (r *Redactor) redactHighEntropy(s string, delta Stats) string {
 		for i < n && !isEntropyDelimiter(s[i]) {
 			i++
 		}
+		// Fast-path: skip tokens shorter than minEntropyLen before any further inspection.
+		if i-start < r.minEntropyLen {
+			if wrote {
+				b.WriteString(s[start:i])
+			}
+			continue
+		}
+
 		span := s[start:i]
 
 		// Handle plain "key:value" tokens (when not a URL or ISO-8601 timestamp)
 		// by evaluating only the value portion after the first colon.
-		prefixEnd := start
 		candStart := start
 		candEnd := i
 		if !strings.Contains(span, "://") && !isISO8601(span) {
 			if colon := strings.IndexByte(span, ':'); colon > 0 && colon < len(span)-1 {
-				prefixEnd = start + colon + 1
-				candStart = prefixEnd
+				candStart = start + colon + 1
 			}
+		}
+
+		if candEnd-candStart < r.minEntropyLen {
+			if wrote {
+				b.WriteString(s[start:i])
+			}
+			continue
 		}
 
 		// Trim trailing sentence/bracket punctuation so "secret." or "[secret]"
@@ -77,6 +90,13 @@ func (r *Redactor) redactHighEntropy(s string, delta Stats) string {
 		}
 		for candEnd > candStart && isTrimPunct(s[candEnd-1]) && !isPlaceholder(s[candStart:candEnd]) {
 			candEnd--
+		}
+
+		if candEnd-candStart < r.minEntropyLen {
+			if wrote {
+				b.WriteString(s[start:i])
+			}
+			continue
 		}
 
 		cand := s[candStart:candEnd]

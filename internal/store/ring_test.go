@@ -308,3 +308,49 @@ func TestRingBufferConcurrency(t *testing.T) {
 		t.Fatalf("Count() = %d, want 128", rb.Count())
 	}
 }
+
+func BenchmarkRingBufferAdd(b *testing.B) {
+	rb := NewRingBuffer(50000)
+	entry := domain.LogEntry{
+		Level:   domain.LevelInfo,
+		Message: "processed checkout request",
+		Raw:     `{"level":"info","msg":"processed checkout request","service":"orders"}`,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rb.Add(entry)
+	}
+}
+
+func BenchmarkRingBufferQuery(b *testing.B) {
+	rb := NewRingBuffer(50000)
+	for i := 0; i < 50000; i++ {
+		lvl := domain.LevelInfo
+		raw := "INFO request handled ok"
+		if i%20 == 0 {
+			lvl = domain.LevelError
+			raw = "ERROR database timeout on shard-3"
+		}
+		rb.Add(domain.LogEntry{Level: lvl, Message: raw, Raw: raw})
+	}
+
+	b.Run("LevelThreshold", func(b *testing.B) {
+		f := domain.Filter{MinLevel: domain.LevelError}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = rb.Query(f)
+		}
+	})
+
+	b.Run("LevelAndRegex", func(b *testing.B) {
+		f := domain.Filter{MinLevel: domain.LevelError, Search: regexp.MustCompile(`timeout`)}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = rb.Query(f)
+		}
+	})
+}

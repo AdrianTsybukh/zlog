@@ -215,13 +215,29 @@ func TestRedactorConcurrency(t *testing.T) {
 }
 
 func BenchmarkRedact(b *testing.B) {
-	r := New()
-	gh := "ghp_" + "9aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"
-	sample := `{"time":"2026-12-22T18:47:51Z","level":"error","msg":"auth failed for alice@example.com from 192.168.1.42","token":"` + gh + `","dsn":"postgres://admin:s3cr3tPass@db.internal:5432/app","request_id":"550e8400-e29b-41d4-a716-446655440000"}`
+	cleanLine := `{"time":"2026-12-22T18:47:51Z","level":"info","msg":"order processed successfully","request_id":"550e8400-e29b-41d4-a716-446655440000","commit":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":"/var/log/zlog/worker.log","elapsed_ms":14}`
 
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = r.Redact(sample)
-	}
+	gh := "ghp_" + "9aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"
+	jwt := "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." +
+		"eyJ" + "zdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0." +
+		"SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	sensitiveLine := `{"time":"2026-12-22T18:47:51Z","level":"error","msg":"auth failed for alice@example.com from 192.168.1.42","auth":"Bearer ` + jwt + `","token":"` + gh + `","dsn":"postgres://admin:s3cr3tPass@db.internal:5432/app","password":"hunter2"}`
+
+	b.Run("CleanLine", func(b *testing.B) {
+		r := New()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = r.Redact(cleanLine)
+		}
+	})
+
+	b.Run("SensitiveLine", func(b *testing.B) {
+		r := New()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = r.Redact(sensitiveLine)
+		}
+	})
 }

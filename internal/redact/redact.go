@@ -181,9 +181,9 @@ func New(opts ...Option) *Redactor {
 }
 
 // Redact masks sensitive values in input and returns the anonymized string.
+// Passing a nil delta avoids allocating a Stats map on the hot path.
 func (r *Redactor) Redact(input string) string {
-	out, _ := r.RedactWithDelta(input)
-	return out
+	return r.redact(input, nil)
 }
 
 // RedactWithDelta masks sensitive values in input and returns both the
@@ -192,6 +192,13 @@ func (r *Redactor) RedactWithDelta(input string) (string, Stats) {
 	delta := make(Stats)
 	if input == "" {
 		return "", delta
+	}
+	return r.redact(input, delta), delta
+}
+
+func (r *Redactor) redact(input string, delta Stats) string {
+	if input == "" {
+		return ""
 	}
 
 	// Apply layers in strict specificity order so structured secrets are never
@@ -206,7 +213,7 @@ func (r *Redactor) RedactWithDelta(input string) (string, Stats) {
 	out = r.redactIPs(out, delta)
 	out = r.redactHighEntropy(out, delta)
 
-	return out, delta
+	return out
 }
 
 // Stats returns a snapshot copy of cumulative replacement counts across all
@@ -245,24 +252,32 @@ func (r *Redactor) placeholder(cat Category, raw string, delta Stats) string {
 	r.stats[cat]++
 	r.mu.Unlock()
 
-	delta[cat]++
+	if delta != nil {
+		delta[cat]++
+	}
 	return ph
 }
 
 func (r *Redactor) redactProviderTokens(s string, delta Stats) string {
+	if !hasProviderTokenTrigger(s) {
+		return s
+	}
 	return providerTokenRe.ReplaceAllStringFunc(s, func(match string) string {
 		return r.placeholder(CategoryToken, match, delta)
 	})
 }
 
 func (r *Redactor) redactJWTs(s string, delta Stats) string {
+	if !strings.Contains(s, "eyJ") || strings.Count(s, ".") < 2 {
+		return s
+	}
 	return jwtRe.ReplaceAllStringFunc(s, func(match string) string {
 		return r.placeholder(CategoryJWT, match, delta)
 	})
 }
 
 func (r *Redactor) redactURLCreds(s string, delta Stats) string {
-	if !strings.Contains(s, "://") || !strings.ContainsRune(s, '@') {
+	if !strings.Contains(s, "://") || strings.IndexByte(s, '@') < 0 {
 		return s
 	}
 	return replaceSubmatches(s, urlCredRe, func(src string, loc []int) (string, bool) {
@@ -276,6 +291,9 @@ func (r *Redactor) redactURLCreds(s string, delta Stats) string {
 }
 
 func (r *Redactor) redactAuthHeaders(s string, delta Stats) string {
+	if !hasAuthHeaderTrigger(s) {
+		return s
+	}
 	return replaceSubmatches(s, authHeaderRe, func(src string, loc []int) (string, bool) {
 		scheme := src[loc[2]:loc[3]]
 		ws := src[loc[4]:loc[5]]
@@ -297,16 +315,25 @@ func (r *Redactor) redactAuthHeaders(s string, delta Stats) string {
 }
 
 func (r *Redactor) redactKeyValues(s string, delta Stats) string {
+	if strings.IndexByte(s, ':') < 0 && strings.IndexByte(s, '=') < 0 {
+		return s
+	}
+	if !hasSensitiveKeyStem(s) {
+		return s
+	}
+
 	// Pass 5a: JSON string pairs ("key": "value") — preserve quotes so JSON stays valid.
-	s = replaceSubmatches(s, kvJSONRe, func(src string, loc []int) (string, bool) {
-		prefix := src[loc[2]:loc[3]]
-		val := src[loc[4]:loc[5]]
-		suffix := src[loc[6]:loc[7]]
-		if val == "" || isPlaceholder(val) || containsPlaceholder(val) {
-			return "", false
-		}
-		return prefix + r.placeholder(CategorySecret, val, delta) + suffix, true
-	})
+	if strings.IndexByte(s, '"') >= 0 && strings.IndexByte(s, ':') >= 0 {
+		s = replaceSubmatches(s, kvJSONRe, func(src string, loc []int) (string, bool) {
+			prefix := src[loc[2]:loc[3]]
+			val := src[loc[4]:loc[5]]
+			suffix := src[loc[6]:loc[7]]
+			if val == "" || isPlaceholder(val) || containsPlaceholder(val) {
+				return "", false
+			}
+			return prefix + r.placeholder(CategorySecret, val, delta) + suffix, true
+		})
+	}
 
 	// Pass 5b: Plain/logfmt pairs (key=value, key="value", key='value', key: value).
 	s = replaceSubmatches(s, kvPlainRe, func(src string, loc []int) (string, bool) {
@@ -342,7 +369,7 @@ func (r *Redactor) redactKeyValues(s string, delta Stats) string {
 }
 
 func (r *Redactor) redactEmails(s string, delta Stats) string {
-	if !strings.ContainsRune(s, '@') {
+	if strings.IndexByte(s, '@') < 0 {
 		return s
 	}
 	return emailRe.ReplaceAllStringFunc(s, func(match string) string {
@@ -353,18 +380,20 @@ func (r *Redactor) redactEmails(s string, delta Stats) string {
 func (r *Redactor) redactIPs(s string, delta Stats) string {
 	// Mask bracketed IPv6 first, then standalone IPv6 (including IPv4-mapped IPv6
 	// like ::ffff:192.0.2.1), and finally IPv4 so IPv6 addresses are never split.
-	if strings.ContainsRune(s, ':') {
-		s = replaceSubmatches(s, ipv6BracketRe, func(src string, loc []int) (string, bool) {
-			inner := src[loc[2]:loc[3]]
-			if !strings.ContainsRune(inner, ':') {
-				return "", false
-			}
-			addr, err := netip.ParseAddr(inner)
-			if err != nil || !addr.Is6() {
-				return "", false
-			}
-			return r.placeholder(CategoryIP, addr.String(), delta), true
-		})
+	if hasIPv6Candidate(s) {
+		if strings.IndexByte(s, '[') >= 0 {
+			s = replaceSubmatches(s, ipv6BracketRe, func(src string, loc []int) (string, bool) {
+				inner := src[loc[2]:loc[3]]
+				if strings.IndexByte(inner, ':') < 0 {
+					return "", false
+				}
+				addr, err := netip.ParseAddr(inner)
+				if err != nil || !addr.Is6() {
+					return "", false
+				}
+				return r.placeholder(CategoryIP, addr.String(), delta), true
+			})
+		}
 
 		s = replaceSubmatches(s, ipv6RawRe, func(src string, loc []int) (string, bool) {
 			start, end := loc[0], loc[1]
@@ -393,7 +422,7 @@ func (r *Redactor) redactIPs(s string, delta Stats) string {
 		})
 	}
 
-	if strings.ContainsRune(s, '.') {
+	if strings.Count(s, ".") >= 3 && hasASCIIDigit(s) {
 		s = replaceSubmatches(s, ipv4RawRe, func(src string, loc []int) (string, bool) {
 			start, end := loc[0], loc[1]
 			if start > 0 {
@@ -501,6 +530,115 @@ func precededByHeaderDelim(s string, pos int) bool {
 			return true
 		default:
 			return false
+		}
+	}
+	return false
+}
+
+// Fast-path O(n) zero-allocation pre-checks skip regex invocation on clean log lines.
+func hasProviderTokenTrigger(s string) bool {
+	return strings.Contains(s, "sk-") ||
+		strings.Contains(s, "ghp_") ||
+		strings.Contains(s, "gho_") ||
+		strings.Contains(s, "ghu_") ||
+		strings.Contains(s, "ghs_") ||
+		strings.Contains(s, "ghr_") ||
+		strings.Contains(s, "github_pat_") ||
+		strings.Contains(s, "AKIA") ||
+		strings.Contains(s, "AIza") ||
+		strings.Contains(s, "xox")
+}
+
+func hasAuthHeaderTrigger(s string) bool {
+	return containsFoldASCII(s, "bearer ") ||
+		containsFoldASCII(s, "basic ") ||
+		containsFoldASCII(s, "bearer\t") ||
+		containsFoldASCII(s, "basic\t")
+}
+
+func hasSensitiveKeyStem(s string) bool {
+	return containsFoldASCII(s, "pass") ||
+		containsFoldASCII(s, "pwd") ||
+		containsFoldASCII(s, "secret") ||
+		containsFoldASCII(s, "token") ||
+		containsFoldASCII(s, "key") ||
+		containsFoldASCII(s, "cookie")
+}
+
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// hasIPv6Candidate is a zero-alloc RFC 4291 pre-check: every valid IPv6 address
+// either uses "::" compression or contains >= 6 colons within a single contiguous
+// [0-9a-fA-F:.] span (8 hex groups = 7 colons; IPv4-embedded = 6 colons).
+// This avoids invoking IPv6 regexes on JSON key/value colons and HH:MM:SS timestamps.
+func hasIPv6Candidate(s string) bool {
+	if strings.Contains(s, "::") {
+		return true
+	}
+	if strings.Count(s, ":") < 6 {
+		return false
+	}
+	colons := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ':' {
+			colons++
+			if colons >= 6 {
+				return true
+			}
+			continue
+		}
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' {
+			continue
+		}
+		colons = 0
+	}
+	return false
+}
+
+// containsFoldASCII performs a zero-allocation ASCII case-insensitive substring
+// search where lowerNeedle is already lowercase ASCII.
+func containsFoldASCII(s, lowerNeedle string) bool {
+	nLen := len(lowerNeedle)
+	if nLen == 0 {
+		return true
+	}
+	if len(s) < nLen {
+		return false
+	}
+
+	firstLower := lowerNeedle[0]
+	firstUpper := firstLower
+	if firstLower >= 'a' && firstLower <= 'z' {
+		firstUpper = firstLower - ('a' - 'A')
+	}
+
+	limit := len(s) - nLen
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstLower && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
 	return false
