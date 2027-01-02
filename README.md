@@ -45,6 +45,12 @@ zlog -f /var/log/app.log -l warn -s "timeout|deadlock"
 # Use a custom AI config file and Ukrainian explanation output
 zlog -f /var/log/app.log --config ~/.config/zlog/config.json --ai-lang uk
 ```
+## Video Preview
+### Tail and follow interactively + redact mode
+https://github.com/user-attachments/assets/2d8d589d-8ca3-4b64-a6ca-4550e6a246ce
+
+### AI Root Cause Explanation
+https://github.com/user-attachments/assets/60ed4041-84e8-482a-9724-303deb1e5976
 
 ## CLI Flags Reference
 
