@@ -19,6 +19,8 @@ type RingBuffer struct {
 	// version monotonically increments on every Add so the TUI tick loop can
 	// skip redundant Query calls and viewport re-renders when nothing changed.
 	version uint64
+	// dropped counts logical entries overwritten once the sliding window is full.
+	dropped uint64
 }
 
 func NewRingBuffer(capacity int) *RingBuffer {
@@ -54,6 +56,9 @@ func (r *RingBuffer) Add(entry domain.LogEntry) {
 
 	// Assign a strictly monotonic Seq before storing so the TUI can pin its
 	// cursor to a specific entry across ring wrap-arounds while paused.
+	if !entry.IsContinuation && r.count == r.capacity {
+		r.dropped++
+	}
 	r.version++
 	entry.Seq = r.version
 	r.entries[r.head] = entry
@@ -153,4 +158,11 @@ func (r *RingBuffer) Capacity() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.capacity
+}
+
+// Dropped returns the number of entries evicted by ring wrap-around.
+func (r *RingBuffer) Dropped() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dropped
 }

@@ -104,6 +104,7 @@ type Model struct {
 	lastVersion  uint64
 	filterDirty  bool
 	matchedCount int
+	droppedCount uint64
 	renderCount  uint64
 }
 
@@ -755,6 +756,7 @@ func (m *Model) refreshData() {
 
 	m.filtered = entries
 	m.matchedCount = len(entries)
+	m.droppedCount = m.ring.Dropped()
 
 	if len(entries) == 0 {
 		m.selectedIdx = 0
@@ -1204,7 +1206,8 @@ func (m Model) renderStatusBar() string {
 	sourceSeg := statusSourceStyle.Render(truncateMiddle(sourceText, maxSourceLen))
 	levelSeg := statusLevelStyle.Render(levelFilterLabelWithMode(m.filter.MinLevel, m.filter.ExactLevel))
 
-	statsSeg := statusStatsStyle.Render(fmt.Sprintf("%d/%d/%d", m.matchedCount, m.ring.Count(), m.ring.Capacity()))
+	statsText := fmt.Sprintf("%d/%d/%d", m.matchedCount, m.ring.Count(), m.ring.Capacity())
+	statsSeg := statusStatsStyle.Render(statsText)
 	var modeSeg string
 	if m.autoScroll {
 		modeSeg = statusLiveStyle.Render("LIVE")
@@ -1216,6 +1219,17 @@ func (m Model) renderStatusBar() string {
 	if m.redacted {
 		left += statusRedactedStyle.Render("REDACTED")
 	}
+
+	if droppedText := formatDroppedSuffix(m.droppedCount); droppedText != "" {
+		// Combine stats and muted dropped suffix only when terminal width fits both
+		// cleanly without clipping the LIVE/PAUSED badge or source label.
+		combinedStats := statusStatsStyle.Padding(0, 0, 0, 1).Render(statsText) +
+			statusDroppedStyle.Padding(0, 1, 0, 1).Render(droppedText)
+		if width-lipgloss.Width(left)-lipgloss.Width(combinedStats)-lipgloss.Width(modeSeg) >= 2 {
+			statsSeg = combinedStats
+		}
+	}
+
 	right := statsSeg + modeSeg
 	if !m.searching {
 		helpSeg := statusHelpHintStyle.Render("? help")

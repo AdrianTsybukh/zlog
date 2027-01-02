@@ -1140,6 +1140,58 @@ func TestAIConfirmKeysWorkWhilePreviewFocused(t *testing.T) {
 	}
 }
 
+func TestStatusBarDroppedIndicator(t *testing.T) {
+	ring := store.NewRingBuffer(3)
+	for i := 1; i <= 3; i++ {
+		ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: fmt.Sprintf("m-%d", i), Raw: fmt.Sprintf("INFO m-%d", i)})
+	}
+
+	m := NewModel(ring, domain.Filter{}, "app.log")
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 100, Height: 20})
+
+	// No evictions yet -> no dropped indicator.
+	bar0 := ansi.Strip(m.renderStatusBar())
+	if strings.Contains(bar0, "dropped") {
+		t.Fatalf("status bar should not show dropped when droppedCount == 0: %q", bar0)
+	}
+
+	// Evict 2 entries via RingBuffer -> refresh picks up Dropped() == 2.
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "m-4", Raw: "INFO m-4"})
+	ring.Add(domain.LogEntry{Level: domain.LevelInfo, Message: "m-5", Raw: "INFO m-5"})
+	m, _ = updateModel(t, m, tickMsg(time.Now()))
+	if m.droppedCount != 2 {
+		t.Fatalf("droppedCount = %d, want 2", m.droppedCount)
+	}
+	barSmall := ansi.Strip(m.renderStatusBar())
+	if !strings.Contains(barSmall, "3/3/3 (+2 dropped)") {
+		t.Fatalf("expected '3/3/3 (+2 dropped)' in status bar, got %q", barSmall)
+	}
+
+	// Thousands formatting (>= 1000).
+	m.droppedCount = 10000
+	barK := ansi.Strip(m.renderStatusBar())
+	if !strings.Contains(barK, "3/3/3 (+10.0k dropped)") {
+		t.Fatalf("expected '3/3/3 (+10.0k dropped)' in status bar, got %q", barK)
+	}
+
+	// Millions formatting (>= 1_000_000).
+	m.droppedCount = 1_500_000
+	barM := ansi.Strip(m.renderStatusBar())
+	if !strings.Contains(barM, "3/3/3 (+1.5M dropped)") {
+		t.Fatalf("expected '3/3/3 (+1.5M dropped)' in status bar, got %q", barM)
+	}
+
+	// Narrow terminal hides dropped suffix cleanly and remains single-line.
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 36, Height: 12})
+	barNarrow := ansi.Strip(m.renderStatusBar())
+	if strings.Contains(barNarrow, "dropped") {
+		t.Fatalf("narrow status bar should hide dropped suffix, got %q", barNarrow)
+	}
+	if strings.Contains(barNarrow, "\n") {
+		t.Fatalf("narrow status bar must stay single-line: %q", barNarrow)
+	}
+}
+
 func TestFormatEntryPlainLocalTime(t *testing.T) {
 	ts := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
 	entry := domain.LogEntry{

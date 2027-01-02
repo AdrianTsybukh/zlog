@@ -307,6 +307,46 @@ func TestRingBufferConcurrency(t *testing.T) {
 	if rb.Count() != 128 {
 		t.Fatalf("Count() = %d, want 128", rb.Count())
 	}
+	wantDropped := uint64(writers*perWriter - 128)
+	if rb.Dropped() != wantDropped {
+		t.Fatalf("Dropped() = %d, want %d", rb.Dropped(), wantDropped)
+	}
+}
+
+func TestRingBufferDroppedCounter(t *testing.T) {
+	rb := NewRingBuffer(3)
+	if rb.Dropped() != 0 {
+		t.Fatalf("initial Dropped() = %d, want 0", rb.Dropped())
+	}
+
+	// Fill up to capacity: no evictions yet.
+	for i := 1; i <= 3; i++ {
+		rb.Add(domain.LogEntry{Level: domain.LevelInfo, Message: fmt.Sprintf("m-%d", i), Raw: fmt.Sprintf("INFO m-%d", i)})
+	}
+	if rb.Dropped() != 0 {
+		t.Fatalf("Dropped() at full capacity before wrap = %d, want 0", rb.Dropped())
+	}
+
+	// Continuation lines merged into the latest entry must NOT increment Dropped().
+	rb.Add(domain.LogEntry{Level: domain.LevelInfo, Raw: "\tat handler.go:10", IsContinuation: true})
+	rb.Add(domain.LogEntry{Level: domain.LevelInfo, Raw: "\tat main.go:20", IsContinuation: true})
+	if rb.Dropped() != 0 {
+		t.Fatalf("Dropped() after continuation merges = %d, want 0", rb.Dropped())
+	}
+
+	// Overwriting 4 more logical entries increments Dropped() to 4.
+	for i := 4; i <= 7; i++ {
+		rb.Add(domain.LogEntry{Level: domain.LevelError, Message: fmt.Sprintf("m-%d", i), Raw: fmt.Sprintf("ERROR m-%d", i)})
+	}
+	if rb.Dropped() != 4 {
+		t.Fatalf("Dropped() after 4 overwrites = %d, want 4", rb.Dropped())
+	}
+
+	// Continuation after wrap-around still must not increment Dropped().
+	rb.Add(domain.LogEntry{Level: domain.LevelError, Raw: "    caused by: timeout", IsContinuation: true})
+	if rb.Dropped() != 4 {
+		t.Fatalf("Dropped() after post-wrap continuation = %d, want 4", rb.Dropped())
+	}
 }
 
 func BenchmarkRingBufferAdd(b *testing.B) {

@@ -115,6 +115,9 @@ var (
 				Background(lipgloss.Color("236")).
 				Foreground(lipgloss.Color("248")).
 				Padding(0, 1)
+	statusDroppedStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("236")).
+				Foreground(lipgloss.Color("243"))
 	statusLiveStyle = lipgloss.NewStyle().
 			Background(lipgloss.Color("22")).
 			Foreground(lipgloss.Color("120")).
@@ -636,6 +639,19 @@ func levelFilterLabelWithMode(l domain.Level, exact bool) string {
 	}
 	// Append "+" to convey minimum-threshold (>=) semantics rather than exact-level matching.
 	return l.String() + "+"
+}
+
+func formatDroppedSuffix(dropped uint64) string {
+	switch {
+	case dropped == 0:
+		return ""
+	case dropped < 1000:
+		return fmt.Sprintf("(+%d dropped)", dropped)
+	case dropped < 1_000_000:
+		return fmt.Sprintf("(+%.1fk dropped)", float64(dropped)/1_000.0)
+	default:
+		return fmt.Sprintf("(+%.1fM dropped)", float64(dropped)/1_000_000.0)
+	}
 }
 
 // FormatHelpOverlay renders a centered, bordered keybinding help modal strictly
